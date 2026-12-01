@@ -285,8 +285,8 @@ static int modify_link_(int sock_fd, const char *if_name, uint16_t nlmsg_type,
     memset(if_msg, 0, sizeof(*if_msg));
     if_msg->ifi_family = AF_UNSPEC;
     if_msg->ifi_index = if_idx;
-    if_msg->ifi_change = ifi_flags;
-    if_msg->ifi_flags = ifi_change;
+    if_msg->ifi_change = ifi_change;
+    if_msg->ifi_flags = ifi_flags;
 
     return rtnetlink_request(sock_fd, nl_hdr, sizeof(buf), err_str, max_len);
 }

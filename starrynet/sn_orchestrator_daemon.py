@@ -7,6 +7,7 @@ import socket
 import threading
 import resource
 import logging
+import signal
 import selectors
 from enum import Enum
 import struct
@@ -94,6 +95,14 @@ class OrchestraterDaemon:
         self.socket_path = SOCKET_PATH
         self.running = False
 
+        # Hundreds of nodes per machine (each holding netlink sockets etc.)
+        # blow past the default soft fd limit; raise it to the hard limit.
+        try:
+            _soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (_hard, _hard))
+        except (ValueError, OSError):
+            pass
+
         if not os.path.exists(self.workdir):
             os.makedirs(self.workdir)
 
@@ -141,6 +150,9 @@ class OrchestraterDaemon:
                 self.host_key.write_private_key(f)
 
     def run(self):
+        signal.signal(signal.SIGINT, self._signal_handler)
+        signal.signal(signal.SIGTERM, self._signal_handler)
+
         sel = selectors.DefaultSelector()
 
         self._start_unix_socket_server()
@@ -152,7 +164,7 @@ class OrchestraterDaemon:
         self.running = True
         self.logger.info("Orchestrater running ...")
         while self.running:
-            events = sel.select()
+            events = sel.select(timeout=1.0)
             for key, mask in events:
                 callback = key.data
                 callback()
@@ -242,6 +254,14 @@ class OrchestraterDaemon:
     def stop(self):
         self.logger.info("Stopping orchestrater daemon...")
         self.running = False
+
+        # Tear down containers/links so netns + vxlan (VNI) are actually freed.
+        try:
+            context = getattr(self, 'orchestrator_context', None)
+            if context is not None:
+                context.clean()
+        except Exception as e:
+            self.logger.error(f"Node cleanup on stop failed: {e}")
 
         if hasattr(self, 'unix_socket'):
             self.unix_socket.close()
@@ -433,6 +453,8 @@ class OrchestraterDaemon:
 
             if cmd_type == 'config':
                 result = self._handle_config(params)
+            elif cmd_type == 'network_state':
+                result = self._get_context().inspect_network()
             elif cmd_type == 'nodes':
                 result = self._handle_nodes(params)
             elif cmd_type == 'damage':
@@ -752,54 +774,49 @@ class OrchestraterDaemon:
         }
 
     def _handle_update_network_batch(self, params):
-        try:
-            context = self._get_context()
-            
-            isl_bw = params.get('isl_bw', '1000')
-            isl_loss = params.get('isl_loss', '0')
-            del_lst = params.get('del', [])
-            upd_lst = params.get('update', [])
-            add_lst = params.get('add', [])
-
-            for src, dst in del_lst:
-                if self.node_mid_dict[src] == self.machine_id:
-                    context.del_if(src, dst)
-                elif self.node_mid_dict[dst] == self.machine_id:
-                    context.del_if(dst, src)
-
-            for src, dst, delay in upd_lst:
-                if self.node_mid_dict[src] == self.machine_id:
-                    context.update_if(src, dst, delay, isl_bw, isl_loss)
-                if self.node_mid_dict[dst] == self.machine_id:
-                    context.update_if(dst, src, delay, isl_bw, isl_loss)
-            
-            for link in add_lst:
-                src, dst, delay = link[0], link[1], link[2]
-                src_ifidx, src_addr4, src_addr6 = link[3], link[4], link[5]
-                dst_ifidx, dst_addr4, dst_addr6 = link[6], link[7], link[8]
-                if self.node_mid_dict[src] == self.machine_id:
-                    if self.node_mid_dict[dst] == self.machine_id:
-                        context.add_link_intra_machine(
-                            src, dst,
-                            src_ifidx, src_addr4, src_addr6,
-                            dst_ifidx, dst_addr4, dst_addr6,
-                            delay, isl_bw, isl_loss
-                        )
+        context = self._get_context()
+        report = {'attempted': {'add': 0, 'update': 0, 'del': 0},
+                  'applied': {'add': 0, 'update': 0, 'del': 0}, 'errors': []}
+        for operation in ('del', 'update', 'add'):
+            for link in params.get(operation, []):
+                src, dst = link[:2]
+                src_mid, dst_mid = self.node_mid_dict[src], self.node_mid_dict[dst]
+                if self.machine_id not in (src_mid, dst_mid):
+                    continue
+                report['attempted'][operation] += 1
+                gsl = src.startswith('GS') or dst.startswith('GS')
+                prefix = 'gsl' if gsl else 'isl'
+                bw = params.get(prefix + '_bw', params.get('isl_bw', '1'))
+                loss = params.get(prefix + '_loss', params.get('isl_loss', '0'))
+                try:
+                    if operation == 'del':
+                        if src_mid == self.machine_id:
+                            context.del_if(src, dst)
+                            # Deleting a veth also removes its peer in the other netns.
+                            if dst_mid == self.machine_id:
+                                context.nodes[dst].peer2link.pop(src, None)
+                        else:
+                            context.del_if(dst, src)
+                    elif operation == 'update':
+                        delay = link[2]
+                        if src_mid == self.machine_id:
+                            context.update_if(src, dst, delay, bw, loss)
+                        if dst_mid == self.machine_id:
+                            context.update_if(dst, src, delay, bw, loss)
                     else:
-                        context.add_link_inter_machine(
-                            src, dst,
-                            context.ip_lst[context.node_mid_dict[dst]],
-                            src_ifidx, src_addr4, src_addr6,
-                            delay, isl_bw, isl_loss
-                        )
-                elif self.node_mid_dict[dst] == self.machine_id:
-                    context.add_link_inter_machine(
-                        dst, src,
-                        context.ip_lst[context.node_mid_dict[dst]],
-                        dst_ifidx, dst_addr4, dst_addr6,
-                        delay, isl_bw, isl_loss
-                    )
-            return f'Delete {len(del_lst)}, update {len(upd_lst)}, add {len(add_lst)} links'
-
-        except Exception as e:
-            raise Exception(f'Network update failed: {str(e)}')
+                        _, _, delay, si, sa4, sa6, di, da4, da6 = link
+                        if src_mid == dst_mid:
+                            context.add_link_intra_machine(src, dst, si, sa4, sa6,
+                                                           di, da4, da6, delay, bw, loss)
+                        elif src_mid == self.machine_id:
+                            context.add_link_inter_machine(src, dst, self.ip_lst[dst_mid],
+                                                           sa4, sa6, delay, bw, loss)
+                        else:
+                            context.add_link_inter_machine(dst, src, self.ip_lst[src_mid],
+                                                           da4, da6, delay, bw, loss)
+                    report['applied'][operation] += 1
+                except Exception as exc:
+                    error = {'operation': operation, 'src': src, 'dst': dst, 'error': str(exc)}
+                    report['errors'].append(error)
+                    self.logger.warning('Link operation failed: %s', error)
+        return report

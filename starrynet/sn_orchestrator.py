@@ -3,6 +3,9 @@ import os
 import subprocess
 import ctypes
 import ipaddress
+import socket
+import fcntl
+import struct
 from typing import Dict, List
 from enum import Enum
 # from line_profiler import LineProfiler
@@ -19,13 +22,17 @@ except ModuleNotFoundError as exc:
 # FIXME
 NETNS_DIR = '/run/netns'
 
-_libc = ctypes.CDLL(None)
+_libc = ctypes.CDLL(None, use_errno=True)
 
 def _switch_netns(node_pid: int):
     CLONE_NEWNET = 0x40000000
     pid_fd = os.open(f'/proc/{node_pid}/ns/net', os.O_RDONLY)
-    _libc.setns(pid_fd, CLONE_NEWNET)
-    os.close(pid_fd)
+    try:
+        if _libc.setns(pid_fd, CLONE_NEWNET) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+    finally:
+        os.close(pid_fd)
 
 def _sysctl(param: str, value: str, check: bool = True):
     try:
@@ -75,6 +82,9 @@ class Node:
         _switch_netns(self.pid)
         pynetlink.if_up('lo', self.socket_fd)
         _sysctl('net.mpls.conf.lo.input', '1', check=False)
+        # Enable forwarding so multi-hop (transit) routing works.
+        _sysctl('net.ipv4.ip_forward', '1', check=False)
+        _sysctl('net.ipv6.conf.all.forwarding', '1', check=False)
 
         addr4 = ipaddress.IPv4Interface(
             f"16.{(self.node_id >> 8) & 0xFF}.{self.node_id & 0xFF}.1/32")
@@ -90,14 +100,52 @@ class Node:
         self.peer2link['lo'] = lo_link
 
     def __del__(self):
-        """Destructor to cleanup resources"""
+        self.close()
+
+    def close(self, namespace_pids=None):
+        if getattr(self, '_closed', False):
+            return
+        self._closed = True
+        # Close the netlink socket first, on its own, so a later failure can
+        # never skip it (otherwise fds leak across runs -> EMFILE).
         try:
-            os.kill(self.pid, 9)
+            if getattr(self, 'socket_fd', -1) >= 0:
+                pynetlink.close_socket(self.socket_fd)
+                self.socket_fd = -1
+        except Exception:
+            pass
+        try:
+            # Kill every process living in this node's netns (e.g. bird).
+            # Otherwise the netns — and the vxlan interfaces (VNI) inside it
+            # outlives the container and poisons later runs.
+            try:
+                if namespace_pids is None:
+                    ns = os.readlink(f'/proc/{self.pid}/ns/net')
+                    host_ns = os.readlink('/proc/1/ns/net')
+                    namespace_pids = []
+                    if ns != host_ns:
+                        for entry in os.listdir('/proc'):
+                            if not entry.isdigit():
+                                continue
+                            try:
+                                if os.readlink(f'/proc/{entry}/ns/net') == ns:
+                                    namespace_pids.append(int(entry))
+                            except OSError:
+                                pass
+                for pid in namespace_pids:
+                    try:
+                        os.kill(pid, 9)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            try:
+                os.kill(self.pid, 9)
+            except OSError:
+                pass
             netns_link = f'{NETNS_DIR}/{self.name}'
             if os.path.islink(netns_link):
                 os.remove(netns_link)
-            if self.socket_fd >= 0:
-                pynetlink.close_socket(self.socket_fd)
         except:
             pass  # Ignore errors during cleanup
     
@@ -118,7 +166,10 @@ class Node:
         pynetlink.modify_addr(True, if_name, addr.packed, addr.network.prefixlen, self.socket_fd)
         pynetlink.modify_addr(True, if_name, addr6.packed, addr6.network.prefixlen, self.socket_fd)
         pynetlink.traffic_control(if_name, delay, bw, loss, self.socket_fd)
-        pynetlink.if_up(if_name, self.socket_fd)
+        if self.status == NodeStatus.DOWN:
+            pynetlink.if_down(if_name, self.socket_fd)
+        else:
+            pynetlink.if_up(if_name, self.socket_fd)
         link = self.peer2link.get(if_name)
         if link is not None:
             link.ipv4 = addr
@@ -137,6 +188,7 @@ class Node:
     def del_if(self, ifname: str):
         _switch_netns(self.pid)
         pynetlink.del_link(ifname, self.socket_fd)
+        self.peer2link.pop(ifname, None)
 
 class OrchestratorContext:
     """Context object to maintain state for orchestrator"""
@@ -156,11 +208,45 @@ class OrchestratorContext:
             pass
 
     def clean(self):
+        _switch_netns(1)
+        ns_pids = {}
+        for entry in os.listdir('/proc'):
+            if not entry.isdigit():
+                continue
+            try:
+                ns = os.readlink(f'/proc/{entry}/ns/net')
+                ns_pids.setdefault(ns, []).append(int(entry))
+            except OSError:
+                pass
+        host_ns = os.readlink('/proc/1/ns/net')
         for node in self.nodes.values():
-            del node
+            try:
+                ns = os.readlink(f'/proc/{node.pid}/ns/net')
+            except OSError:
+                ns = None
+            if ns == host_ns:
+                raise RuntimeError(f'Refusing to clean node {node.name} in host netns')
+            node.close(ns_pids.get(ns, []))
         
         self.nodes.clear()
         self.damage_lst.clear()
+
+    def inspect_network(self):
+        result = {}
+        try:
+            for name, node in self.nodes.items():
+                _switch_netns(node.pid)
+                interfaces = {}
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    for idx, ifname in socket.if_nameindex():
+                        request = struct.pack('256s', ifname.encode())
+                        flags = struct.unpack_from('H', fcntl.ioctl(sock, 0x8913, request), 16)[0]
+                        interfaces[ifname] = {'index': idx, 'up': bool(flags & 1)}
+                result[name] = {'state': node.status.name, 'interfaces': interfaces,
+                                'registered_peers': list(node.peer2link)}
+        finally:
+            _switch_netns(1)
+        return result
 
     def init_nodes(self, base_dir, node_configs):
         """
@@ -171,6 +257,10 @@ class OrchestratorContext:
             node_configs: Dict mapping node names to their global unique IDs
                          e.g., {'node1': 1, 'node2': 5, 'node3': 10}
         """
+        # The daemon's netns is sticky (setns in _switch_netns), so after a
+        # previous run it may still sit in a container netns, which lacks these
+        # sysctls. Switch back to the host netns (PID 1's) first.
+        _switch_netns(1)
         _sysctl('net.ipv4.neigh.default.gc_thresh1', '4096')
         _sysctl('net.ipv4.neigh.default.gc_thresh2', '8192')
         _sysctl('net.ipv4.neigh.default.gc_thresh3', '16384')
@@ -190,7 +280,7 @@ class OrchestratorContext:
             os.makedirs(node_dir, exist_ok=True)
             self.nodes[node_name] = Node(node_name, node_dir, node_id=node_id)
             
-        _switch_netns(os.getpid())
+        _switch_netns(1)  # leave the daemon back in the host netns
         return {
             name: (node.peer2link['lo'].ipv4.compressed, node.peer2link['lo'].ipv6.compressed)
             for name, node in self.nodes.items()
@@ -207,7 +297,10 @@ class OrchestratorContext:
         if node1 is None or node2 is None:
             return
 
-        pynetlink.add_link_veth(node1.pid, src_ifidx, name2, node2.pid, dst_ifidx, name1, self._main_net_sock_fd)
+        try:
+            pynetlink.add_link_veth(node1.pid, src_ifidx, name2, node2.pid, dst_ifidx, name1, self._main_net_sock_fd)
+        except Exception as e:
+            raise RuntimeError(f"add_veth {name1}<->{name2} ifidx {src_ifidx}/{dst_ifidx}: {e}")
         node1.register_if(name2, src_ifidx)
         node2.register_if(name1, dst_ifidx)
         node1.init_if(name2, src_addr4, src_addr6, delay, bw, loss)
@@ -222,11 +315,20 @@ class OrchestratorContext:
         if node1 is None:
             return
 
-        pynetlink.add_link_vxlan(
-            node1.pid, name2,
-            idx, ipaddress.ip_address(remote_ip).packed,
-            self._main_net_sock_fd
-        )
+        # VXLAN id (VNI) is recovered from the link IPv4 address 10.<hi>.<lo>.x,
+        # so both ends of the same link compute an identical id.
+        octets = ipaddress.IPv4Interface(addr4).ip.packed
+        vxlan_id = (octets[1] << 8) | octets[2]
+        try:
+            pynetlink.add_link_vxlan(
+                node1.pid, name2,
+                vxlan_id, ipaddress.ip_address(remote_ip).packed,
+                self._main_net_sock_fd
+            )
+        except Exception as e:
+            raise RuntimeError(f"add_vxlan node={name1} peer={name2} vni={vxlan_id} remote={remote_ip}: {e}")
+        _switch_netns(node1.pid)
+        node1.register_if(name2, socket.if_nametoindex(name2))
         node1.init_if(name2, addr4, addr6, delay, bw, loss)
 
     def init_route_daemons(self, conf_path: str, nodes: str):
@@ -242,7 +344,8 @@ class OrchestratorContext:
             if node is None:
                 continue
             proc = node.run_command(('bird', '-c', conf_path, '-s', ctl_path))
-            proc.wait()
+            if proc.wait() != 0:
+                raise RuntimeError(f'BIRD failed to start on {node_name}')
 
     def set_static_route(self, src: str, dst: str, next_hop: str):
         src_node = self.nodes.get(src)
@@ -257,14 +360,21 @@ class OrchestratorContext:
             (True, dst_network.network_address.packed, dst_network.prefixlen, next_hop, via_addr)
         ])
 
-    def get_ping_command(self, src: str, dst: str, extra_args: List[str] = []):
+    def get_ping_command(self, src: str, dst_addr: str, extra_args: List[str] = []):
+        # dst_addr is the destination's lo IP, resolved by the master, so that a
+        # cross-machine target (not present in this worker's node table) works too.
         src_node = self.nodes.get(src)
-        dst_node = self.nodes.get(dst)
-        if src_node is None or dst_node is None:
+        if src_node is None:
             return None
-
-        dst_addr = dst_node.peer2link['lo'].ipv4.ip.compressed
-        return src_node, ('ping', '-c', '4', '-i', '0.01', *extra_args, dst_addr)
+        # Keep the four-packet default only when the caller did not set a count/deadline.
+        bounded = any(arg in ('-c', '-w') or arg.startswith(('-c', '-w'))
+                      for arg in extra_args)
+        defaults = [] if bounded else ['-c', '4']
+        if not any(arg.startswith('-I') for arg in extra_args):
+            # Endpoint-only routing requires replies to return to the node's
+            # advertised loopback, rather than an outgoing link's address.
+            defaults.extend(['-I', str(src_node.peer2link['lo'].ipv4.ip)])
+        return src_node, ('ping', '-i', '0.2', *defaults, *extra_args, dst_addr)
 
     def get_iperf_commands(self, src: str, dst: str, src_args: List[str] = [], dst_args: List[str] = []):
         src_node = self.nodes.get(src)
@@ -273,9 +383,11 @@ class OrchestratorContext:
             return None
 
         dst_addr = dst_node.peer2link['lo'].ipv4.ip.compressed
+        src_addr = src_node.peer2link['lo'].ipv4.ip.compressed
+        bind_args = [] if any(arg.startswith('-B') for arg in src_args) else ['-B', src_addr]
         return (
             (dst_node, ('iperf3', '-s', '-1', *dst_args)),
-            (src_node, ('iperf3', '-c', dst_addr, *src_args)),
+            (src_node, ('iperf3', '-c', dst_addr, *bind_args, *src_args)),
         )
 
     def get_exec_command(self, node_name: str, cmd: str):
@@ -307,8 +419,10 @@ class OrchestratorContext:
         for node_name in random_list:
             node = self.nodes.get(node_name)
             if node is None:
-                print(f"Node {node_name} not found")
+                raise ValueError(f"Node {node_name} not found")
+            if node.status == NodeStatus.DOWN:
                 continue
+            node.status = NodeStatus.DOWN
             
             _switch_netns(node.pid)
             for ifname, link in node.peer2link.items():
@@ -328,13 +442,8 @@ class OrchestratorContext:
             for ifname, link in node.peer2link.items():
                 if link.if_idx == 1:
                     continue
-                try:
-                    pynetlink.if_up(ifname, node.socket_fd)
-                    pynetlink.modify_addr(
-                        True, ifname, link.ipv6.ip.packed, link.ipv6.network.prefixlen, node.socket_fd
-                    )
-                except:
-                    pass
+                pynetlink.if_up(ifname, node.socket_fd)
+            node.status = NodeStatus.UP
 
         self.damage_lst.clear()
 

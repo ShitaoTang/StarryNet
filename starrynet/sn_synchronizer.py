@@ -12,6 +12,7 @@ import glob
 import random
 import ipaddress
 import heapq
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from collections import defaultdict
 from typing import List, Tuple, Dict, Any
@@ -77,6 +78,7 @@ class StarryNet():
         self.IP_version = sn_args.IP_version
         self.step = sn_args.step
         self.duration = sn_args.duration
+        self.network_history = []
         self.sat_bandwidth = sn_args.sat_bandwidth
         self.sat_ground_bandwidth = sn_args.sat_ground_bandwidth
         self.sat_loss = sn_args.sat_loss
@@ -389,29 +391,34 @@ class StarryNet():
 
     def create_links(self):
         print('Initializing links using pre-computed topology data...')
-        thread_lst = []
         begin = time.time()
         
-        # Get initial topology data from Observer (t=1 corresponds to initial state)
-        initial_network_update = self.changes_t[0]
-
-        initial_network_update['isl_bw'] = str(self.sat_bandwidth)
-        initial_network_update['isl_loss'] = str(self.sat_loss)
-        initial_network_update['gsl_bw'] = str(self.sat_ground_bandwidth)
-        initial_network_update['gsl_loss'] = str(self.sat_ground_loss)
-        
-        for worker in self.worker_lst:
-            thread = threading.Thread(
-                target=worker.update_network,
-                args=(initial_network_update,)
-            )
-            thread.start()
-            thread_lst.append(thread)
-        
-        for thread in thread_lst:
-            thread.join()
+        # Snapshot zero corresponds to the configured UTC start time.
+        self._apply_network_update(self.changes_t[0], 0)
         
         print("Link initialization:", time.time() - begin, 's consumed.')
+
+
+    def _apply_network_update(self, changes, t):
+        changes = dict(changes, isl_bw=str(self.sat_bandwidth),
+                       isl_loss=str(self.sat_loss), gsl_bw=str(self.sat_ground_bandwidth),
+                       gsl_loss=str(self.sat_ground_loss))
+        records = []
+        with ThreadPoolExecutor(max_workers=len(self.worker_lst)) as pool:
+            futures = [pool.submit(worker.update_network, changes) for worker in self.worker_lst]
+            for mid, future in enumerate(futures):
+                try:
+                    result = future.result()
+                    if not isinstance(result, dict) or 'errors' not in result:
+                        raise RuntimeError('Worker lacks structured link reports; deploy the updated worker')
+                    records.append(dict(worker=mid, time=t, **result))
+                except Exception as exc:
+                    records.append({'worker': mid, 'time': t, 'errors': [str(exc)]})
+        self.network_history.extend(records)
+        errors = [record for record in records if record['errors']]
+        if errors:
+            raise RuntimeError(f'Network update failed at {t}s: {errors}')
+        return records
 
     def run_routing_daemon(self, bird_conf_path, node_lst='all'):
         with open(bird_conf_path, 'r') as f:
@@ -438,6 +445,14 @@ class StarryNet():
         if node_info is None:
             return None
         return node_info.worker
+
+    def _node_lo_ip(self, node):
+        # Resolve a node's lo IPv4 on the master side, so cross-machine targets
+        # (absent from a worker's local node table) can still be reached.
+        node_info = self.nodes.get(node)
+        if node_info is not None and getattr(node_info, 'addr4', None) is not None:
+            return node_info.addr4.ip.compressed
+        return node
 
     def _next_event_id(self):
         self._event_seq += 1
@@ -792,7 +807,7 @@ class StarryNet():
                 'ping',
                 lambda event: (
                     event.params['src'],
-                    event.params['dst'],
+                    self._node_lo_ip(event.params['dst']),
                     event.params.get('extra_args', []),
                 ),
                 lambda worker, args_lst: worker.ping_batch(args_lst),

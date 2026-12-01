@@ -39,7 +39,7 @@ def sn_load_file(path):
     # TODO: parser.add_argument('--handover', default=table["Handover policy"])
     # TODO: parser.add_argument('--time_slot', type=int, default=100)
     # TODO: parser.add_argument('--user_num', type=int, default=0)
-    sn_args = parser.parse_args()
+    sn_args = parser.parse_args([])
     sn_args.__setattr__('machine_lst', table['Machines'])
     shell_lst = table['Shells']
     for shell in shell_lst:

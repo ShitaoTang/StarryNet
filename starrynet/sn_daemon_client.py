@@ -57,6 +57,7 @@ class SSHDaemonClient:
 
             # Open interactive session
             self._channel = self._client.invoke_shell()
+            self._channel.settimeout(self.timeout)
             self._connected = True
             self.logger.info(f"SSH connected to daemon at {self.host}:{self.port}")
 
@@ -117,7 +118,8 @@ class SSHDaemonClient:
 
         except Exception as e:
             self.logger.error(f"SSH command failed: {e}")
-            self._connected = False
+            self.disconnect()
+            raise
 
     def _send_message_with_length_ssh(self, data: str):
         try:
@@ -207,6 +209,12 @@ class SSHDaemonClient:
 
         return nodes
 
+    def network_state(self):
+        response = self._send_command_via_ssh({'c': 'network_state', 'p': {}})
+        if response.get('status') != 'success':
+            raise RuntimeError(f'Network inspection failed: {response.get("message")}')
+        return response['result']
+
     def update_network(self, link_updates: dict):
         """Update network with link changes sent directly
 
@@ -236,6 +244,7 @@ class SSHDaemonClient:
         response = self._send_command_via_ssh(command)
         if response.get('status') != 'success':
             raise Exception(f"Failed to update network: {response.get('message')}")
+        return response.get('result')
 
     def check_utility(self):
         command = {
