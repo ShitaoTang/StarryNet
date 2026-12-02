@@ -56,10 +56,11 @@ class NodeStatus(Enum):
 class Node:
     """Node object representing a network node in the orchestrator"""
     
-    def __init__(self, name: str, node_dir: str, node_id: int = 0):
+    def __init__(self, name: str, node_dir: str, node_id: int = 0, *,
+                 lower_dir: str = "/"):
         self.name = name
         self.node_id = node_id
-        self.pid = pyctr.container_run(node_dir, name)
+        self.pid = pyctr.container_run(node_dir, name, lower_dir)
         self.status = NodeStatus.UP
         netns_link = f'{NETNS_DIR}/{name}'
         if os.path.islink(netns_link):
@@ -154,6 +155,15 @@ class Node:
         return subprocess.Popen(
             ('nsenter', '-m', '-u', '-i', '-n', '-p', '-t', str(self.pid), *command),
             *args, **kwargs
+        )
+
+    def run_in_root(self, command, *args, **kwargs):
+        """Launch a process in the satellite namespaces with its root and cwd."""
+        pid = str(self.pid)
+        return subprocess.Popen(
+            ('nsenter', '-t', pid, '-m', '-u', '-i', '-n', '-p',
+             f'--root=/proc/{pid}/root', '--wd=/', '--', *command),
+            *args, **kwargs,
         )
 
     def register_if(self, if_name: str, if_idx: int):
