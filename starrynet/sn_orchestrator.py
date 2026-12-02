@@ -8,6 +8,7 @@ import fcntl
 import struct
 from typing import Dict, List
 from enum import Enum
+from pathlib import Path
 # from line_profiler import LineProfiler
 
 try:
@@ -157,12 +158,67 @@ class Node:
             *args, **kwargs
         )
 
+    def _root_command(self, command):
+        pid = str(self.pid)
+        return ('nsenter', '-t', pid, '-m', '-u', '-i', '-n', '-p',
+                f'--root=/proc/{pid}/root', '--wd=/', '--', *command)
+
     def run_in_root(self, command, *args, **kwargs):
         """Launch a process in the satellite namespaces with its root and cwd."""
-        pid = str(self.pid)
+        return subprocess.Popen(self._root_command(command), *args, **kwargs)
+
+    def run_in_cgroup(self, command, cgroup, *args, **kwargs):
+        """Launch with a private cgroup view rooted at an empty delegated cgroup.
+
+        The caller owns this cgroup, sets its resource limits and removes it
+        after the runtime and its children have exited. The satellite root
+        must provide sh, unshare, mount, and a /sys/fs/cgroup mount point.
+        """
+        root = Path('/sys/fs/cgroup')
+        cgroup = Path(cgroup).resolve(strict=True)
+        if cgroup == root or not cgroup.is_relative_to(root):
+            raise ValueError('expected a delegated child of /sys/fs/cgroup')
+
+        if (cgroup / 'cgroup.type').read_text().strip() != 'domain':
+            raise ValueError('expected a domain cgroup')
+        if ('populated 0' not in (cgroup / 'cgroup.events').read_text().splitlines()
+                or (cgroup / 'cgroup.subtree_control').read_text().split()
+                or any(entry.is_dir() for entry in cgroup.iterdir())):
+            raise ValueError('expected an empty cgroup with no enabled subtree controllers')
+
+        controllers = ('cpu', 'cpuset', 'io', 'memory', 'pids')
+        available = set((cgroup / 'cgroup.controllers').read_text().split())
+        missing = set(controllers) - available
+        if missing:
+            raise ValueError('missing delegated cgroup controllers: ' + ', '.join(sorted(missing)))
+
+        # Anchor the cgroup namespace at the satellite budget. Move into a
+        # leaf before enabling controllers on the now-empty budget cgroup.
+        worker_launch = """
+cgroup=$1; controllers=$2; shift 2
+mkdir -- "$cgroup/runtime"
+printf '%s\n' "$$" > "$cgroup/cgroup.procs"
+exec unshare --cgroup sh -ec '
+    cgroup=$1; controllers=$2; shift 2
+    printf "%s\n" "$$" > "$cgroup/runtime/cgroup.procs"
+    printf "%s\n" "$controllers" > "$cgroup/cgroup.subtree_control"
+    exec "$@"
+' sh "$cgroup" "$controllers" "$@"
+"""
+        # Mount the writable view only in the runtime's mount namespace.
+        satellite_launch = """
+mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup
+IFS= read -r membership < /proc/self/cgroup
+test "$membership" = "0::/runtime"
+exec "$@"
+"""
+        entry = self._root_command((
+            'unshare', '--mount', '--propagation', 'private',
+            'sh', '-ec', satellite_launch, 'sh', *command,
+        ))
+        enabled = ' '.join('+' + controller for controller in controllers)
         return subprocess.Popen(
-            ('nsenter', '-t', pid, '-m', '-u', '-i', '-n', '-p',
-             f'--root=/proc/{pid}/root', '--wd=/', '--', *command),
+            ('sh', '-ec', worker_launch, 'sh', str(cgroup), enabled, *entry),
             *args, **kwargs,
         )
 
