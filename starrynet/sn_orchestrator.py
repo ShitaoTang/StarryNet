@@ -161,7 +161,7 @@ class Node:
     def _root_command(self, command):
         pid = str(self.pid)
         return ('nsenter', '-t', pid, '-m', '-u', '-i', '-n', '-p',
-                f'--root=/proc/{pid}/root', '--wd=/', '--', *command)
+                f'--root=/proc/{pid}/root', '--wdns=/', '--', *command)
 
     def run_in_root(self, command, *args, **kwargs):
         """Launch a process in the satellite namespaces with its root and cwd."""
@@ -172,7 +172,7 @@ class Node:
 
         The caller owns this cgroup, sets its resource limits and removes it
         after the runtime and its children have exited. The satellite root
-        must provide sh, unshare, mount, and a /sys/fs/cgroup mount point.
+        must provide sh, unshare, mount and mkdir.
         """
         root = Path('/sys/fs/cgroup')
         cgroup = Path(cgroup).resolve(strict=True)
@@ -207,9 +207,10 @@ exec unshare --cgroup sh -ec '
 """
         # Mount the writable view only in the runtime's mount namespace.
         satellite_launch = """
-mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup
 IFS= read -r membership < /proc/self/cgroup
 test "$membership" = "0::/runtime"
+mkdir -p /sys/fs/cgroup
+mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup
 exec "$@"
 """
         entry = self._root_command((
