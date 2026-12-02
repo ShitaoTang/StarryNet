@@ -88,16 +88,16 @@ Example:
 sudo sn-worker \
   --workdir test \
   --machine-id 0 \
-  --ssh-username abc \
-  --ssh-password 123456
+  --username <username> \
+  --password <password>
 ```
 
 Important details:
 
-- `--ssh-username` and `--ssh-password` must match the `username` and `password` fields in `config.json`
-- `--ssh-port` defaults to `18888`, which should match the `port` field in `config.json`
+- `--username` and `--password` must match the `username` and `password` fields in `config.json`
+- `--port` defaults to `18888`, which should match the `port` field in `config.json`
 - `--workdir` is where the daemon writes logs, SSH host keys, and runtime artifacts
-- for the sample `config.json`, `127.0.0.1:18888` is the expected local worker endpoint
+- start with one worker at `127.0.0.1:18888` for a local trial, then configure additional workers as needed
 
 You can inspect all daemon options with:
 
@@ -114,8 +114,8 @@ At minimum, review the `Machines` section:
   {
     "IP": "127.0.0.1",
     "port": 18888,
-    "username": "abc",
-    "password": "123456"
+    "username": "<username>",
+    "password": "<password>"
   }
 ]
 ```
@@ -131,6 +131,19 @@ Other commonly changed fields:
 - `sat-ground loss ("X"% )`
 - `antenna number`
 - `antenna elevation angle`
+- `Dynamic topology`: freeze the initial topology when false
+- `Start time (UTC)`: fixed, timezone-aware orbit start time
+- `Routing wait (s)`: wait before checking route convergence
+- `Random seed`: reproducible satellite failure selection
+- `Propagation delay multiplier`: explicit delay calibration, default 1
+
+These settings are optional. Existing configurations default to dynamic topology,
+a routing wait of 120 seconds, a random seed of 1, and a propagation delay
+multiplier of 1. When omitted, the UTC start uses the original Walker
+observation time, `2022-01-01T01:00:00Z`. Set it explicitly for a reproducible
+scenario across versions.
+
+Network updates return structured errors. Update the master and worker code together.
 
 ### 3. Run the Python example
 

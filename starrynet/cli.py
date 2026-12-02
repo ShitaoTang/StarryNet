@@ -146,8 +146,8 @@ class CLI(Cmd):
             "  set_damage RATIO TIME\n"
             "  set_recovery TIME\n"
             "  set_static_route SRC DST NEXT_HOP TIME\n"
-            "  set_ping SRC DST TIME\n"
-            "  set_iperf SRC DST TIME\n"
+            "  set_ping SRC DST TIME [PING_ARGS...]\n"
+            "  set_iperf SRC DST TIME [CLIENT_ARGS...]\n"
             "  events\n"
             "  event EVENT_ID\n"
             "  event_result EVENT_ID\n"
@@ -167,6 +167,8 @@ class CLI(Cmd):
             f"config dir: {self.sn.configuration_dir}\n"
             f"duration: {self.sn.duration}s\n"
             f"step: {self.sn.step}s\n"
+            f"dynamic topology: {self.sn.dynamic_topology}\n"
+            f"routing wait: {self.sn.routing_wait}s\n"
             f"nodes: {len(self.sn.nodes)}\n"
             f"workers: {len(self.sn.worker_lst)}\n"
             f"events: {len(self.sn.list_events())}\n"
@@ -307,7 +309,7 @@ class CLI(Cmd):
         self.do_set_static_route(line)
 
     def do_set_ping(self, line):
-        args = self._require_args(line, 3, "set_ping SRC DST TIME")
+        args = self._require_at_least_args(line, 3, "set_ping SRC DST TIME [PING_ARGS...]")
         if args is None:
             return
         src, dst = args[:2]
@@ -316,11 +318,11 @@ class CLI(Cmd):
         t = self._parse_int(args[2], "TIME")
         if t is None:
             return
-        event_id = self.sn.set_ping(src=src, dst=dst, t=t)
+        event_id = self.sn.set_ping(src=src, dst=dst, t=t, extra_args=args[3:])
         output(f"ping scheduled: {event_id}\n")
 
     def do_set_iperf(self, line):
-        args = self._require_args(line, 3, "set_iperf SRC DST TIME")
+        args = self._require_at_least_args(line, 3, "set_iperf SRC DST TIME [CLIENT_ARGS...]")
         if args is None:
             return
         src, dst = args[:2]
@@ -329,7 +331,7 @@ class CLI(Cmd):
         t = self._parse_int(args[2], "TIME")
         if t is None:
             return
-        event_id = self.sn.set_iperf(src=src, dst=dst, t=t)
+        event_id = self.sn.set_iperf(src=src, dst=dst, t=t, src_args=args[3:])
         output(f"iperf scheduled: {event_id}\n")
 
     def do_set_perf(self, line):

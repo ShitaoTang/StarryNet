@@ -55,6 +55,18 @@ static int container_init(
         return child_err("mount rprivate newroot failed: ", err_fd);
     }
 
+    // Mount while the parent procfs is still visible. Rootless procfs checks
+    // can reject a mount after pivot_root has hidden the old /proc.
+    char proc_root[PATH_MAX];
+    int proc_len = snprintf(proc_root, sizeof(proc_root), "%s/proc", newroot);
+    if (proc_len < 0 || (size_t)proc_len >= sizeof(proc_root)) {
+        errno = ENAMETOOLONG;
+        return child_err("proc path too long: ", err_fd);
+    }
+    if(mount("proc", proc_root, "proc", MS_NOSUID|MS_NOEXEC|MS_NODEV, NULL) != 0) {
+        return child_err("mount /proc failed: ", err_fd);
+    }
+
     if(chdir(newroot) != 0) {
         return child_err("chdir failed: ", err_fd);
     }
@@ -68,10 +80,6 @@ static int container_init(
     }
     if(umount2 (".", MNT_DETACH) != 0) {
         return child_err("umount2 failed: ", err_fd);
-    }
-    // mount proc
-    if(mount("proc", "/proc", "proc", MS_NOSUID|MS_NOEXEC|MS_NODEV, NULL) != 0) {
-        return child_err("mount /proc failed: ", err_fd);
     }
     // new session, detach to become a daemon process 
     if(setsid() < 0) {
@@ -123,8 +131,12 @@ int container_enter(pid_t ctr_pid, char *const* argv, int err_fd) {
 // in parent process
 // on success, ret > 0 means child pid.
 // ret < 0 for parent err, ret == 0 for child err
-static int container_run_inner(
-    const char *base_dir, const char *hostname, char *chd_err, size_t max_len) {
+static int container_run_inner(const char *base_dir, const char *hostname,
+                const char *lower_dir, char *chd_err, size_t max_len) {
+    if (strpbrk(base_dir, ",:\\") || strpbrk(lower_dir, ",:\\")) {
+        errno = EINVAL;
+        return -1;
+    }
     // 0755
     const mode_t MODE = S_IRWXU | (S_IRGRP|S_IXGRP) | (S_IROTH|S_IXOTH);
     const char* UPPER_DIR = "upper";
@@ -145,10 +157,15 @@ static int container_run_inner(
 
     char overlay_opt[PATH_MAX * 3];
     char new_root[PATH_MAX];
-    snprintf(overlay_opt, sizeof(overlay_opt),
-        "lowerdir=/,upperdir=%s/%s,workdir=%s/%s",
-        base_dir, UPPER_DIR, base_dir, WORK_DIR);
-    snprintf(new_root, sizeof(new_root), "%s/%s", base_dir, NEWROOT);
+    int opt_len = snprintf(overlay_opt, sizeof(overlay_opt),
+                    "lowerdir=%s,upperdir=%s/%s,workdir=%s/%s",
+                    lower_dir, base_dir, UPPER_DIR, base_dir, WORK_DIR);
+    int root_len = snprintf(new_root, sizeof(new_root), "%s/%s", base_dir, NEWROOT);
+    if (opt_len < 0 || (size_t)opt_len >= sizeof(overlay_opt)
+        || root_len < 0 || (size_t)root_len >= sizeof(new_root)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     
     int err_fds[2], event_fd;
     if(pipe(err_fds) != 0 || (event_fd = eventfd(0, 0)) < 0) return -1;
@@ -238,14 +255,16 @@ static int container_exec_inner(
 static PyObject *container_run(PyObject *self, PyObject *args) {
     const char *base_dir = NULL;
     const char *hostname = NULL;
+    const char *lower_dir = "/";
     char chd_err[256];
     int pid;
 
     if (!PyArg_ParseTuple(args,
-        "ss:container_run(base_dir, hostname)", &base_dir, &hostname))
+        "ss|s:container_run(base_dir, hostname, lower_dir='/')",
+        &base_dir, &hostname, &lower_dir))
         return NULL;
 
-    pid = container_run_inner(base_dir, hostname, chd_err, sizeof(chd_err) - 1);
+    pid = container_run_inner(base_dir, hostname, lower_dir, chd_err, sizeof(chd_err) - 1);
     if(pid < 0) {
         PyErr_SetFromErrno(PyExc_OSError);
         return NULL;

@@ -1,9 +1,13 @@
 import os
 import json
 import argparse
+from datetime import datetime, timedelta, timezone
 import paramiko
 import numpy
 import random
+
+# Preserve the original Walker observation start for configurations without a date.
+DEFAULT_ORBIT_START_UTC = datetime(2022, 1, 1, 1, tzinfo=timezone.utc)
 
 def sn_load_file(path):
     f = open(path, 'r', encoding='utf8')
@@ -40,6 +44,25 @@ def sn_load_file(path):
     # TODO: parser.add_argument('--time_slot', type=int, default=100)
     # TODO: parser.add_argument('--user_num', type=int, default=0)
     sn_args = parser.parse_args([])
+    sn_args.dynamic_topology = table.get('Dynamic topology', True)
+    sn_args.start_time = DEFAULT_ORBIT_START_UTC
+    if 'Start time (UTC)' in table:
+        try:
+            start_time = datetime.fromisoformat(table['Start time (UTC)'].replace('Z', '+00:00'))
+        except (AttributeError, ValueError) as error:
+            raise ValueError('Start time (UTC) must be an ISO 8601 UTC timestamp') from error
+        if start_time.utcoffset() != timedelta(0):
+            raise ValueError('Start time (UTC) must include Z or +00:00')
+        sn_args.start_time = start_time
+    sn_args.routing_wait = table.get('Routing wait (s)', 120)
+    sn_args.random_seed = table.get('Random seed', 1)
+    sn_args.delay_multiplier = table.get('Propagation delay multiplier', 1.0)
+    if sn_args.duration <= 0 or sn_args.step <= 0:
+        raise ValueError('Duration and step must be positive')
+    if not isinstance(sn_args.dynamic_topology, bool):
+        raise ValueError('Dynamic topology must be a JSON boolean')
+    if sn_args.routing_wait < 0 or sn_args.delay_multiplier <= 0:
+        raise ValueError('Routing wait must be nonnegative and delay multiplier positive')
     sn_args.__setattr__('machine_lst', table['Machines'])
     shell_lst = table['Shells']
     for shell in shell_lst:

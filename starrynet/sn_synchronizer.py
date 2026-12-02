@@ -78,7 +78,12 @@ class StarryNet():
         self.IP_version = sn_args.IP_version
         self.step = sn_args.step
         self.duration = sn_args.duration
+        self.dynamic_topology = sn_args.dynamic_topology
+        self.routing_wait = sn_args.routing_wait
+        self.random_seed = sn_args.random_seed
+        self.random = random.Random(self.random_seed)
         self.network_history = []
+        self.tick_history = []
         self.sat_bandwidth = sn_args.sat_bandwidth
         self.sat_ground_bandwidth = sn_args.sat_ground_bandwidth
         self.sat_loss = sn_args.sat_loss
@@ -144,6 +149,11 @@ class StarryNet():
                             idx = cnt
                             idx_dict[key] = idx
                             cnt += 1
+                        # Grid ISLs retain addresses and interface IDs
+                        if t and dst in nodes[sat_name].links_t[t - 1]:
+                            nodes[sat_name].links_t[t][dst] = nodes[sat_name].links_t[t - 1][dst]
+                            nodes[dst].links_t[t][sat_name] = nodes[dst].links_t[t - 1][sat_name]
+                            continue
                         nodes[sat_name].links_t[t][dst] = LinkInfo(
                             dst=dst,
                             addr4=ipaddress.IPv4Interface(f'10.{idx >> 8}.{idx & 0xFF}.10/24'),
@@ -311,7 +321,7 @@ class StarryNet():
                 if len(sat_names) > 0:
                     assigned_shells.append((self.shell_lst[shell_id]['name'], sat_names))
                     sat_names = []
-                print(assigned_shells)
+                print(f'Worker {i}: {sum(len(names) for _, names in assigned_shells)} satellites')
                 assigned_shell_lst.append(assigned_shells)
         else:
             # only divide shell
@@ -398,7 +408,6 @@ class StarryNet():
         
         print("Link initialization:", time.time() - begin, 's consumed.')
 
-
     def _apply_network_update(self, changes, t):
         changes = dict(changes, isl_bw=str(self.sat_bandwidth),
                        isl_loss=str(self.sat_loss), gsl_bw=str(self.sat_ground_bandwidth),
@@ -420,24 +429,25 @@ class StarryNet():
             raise RuntimeError(f'Network update failed at {t}s: {errors}')
         return records
 
-    def run_routing_daemon(self, bird_conf_path, node_lst='all'):
+    def run_routing_daemon(self, bird_conf_path, node_lst='all', wait_seconds=None):
+        wait_seconds = self.routing_wait if wait_seconds is None else wait_seconds
+        if wait_seconds < 0:
+            raise ValueError('wait_seconds must be nonnegative')
         with open(bird_conf_path, 'r') as f:
             bird_conf = f.read()
         print('Initializing routing ...')
         if node_lst == 'all':
             for worker in self.worker_lst:
                 worker.init_routing('all', bird_conf)
-            print("Routing daemon initialized. Wait 30s for route converged")
+            print(f"Routing daemon initialized. Waiting {wait_seconds}s before probes")
         else:
             rtd_lsts = defaultdict(list)
-            for name, node in self.nodes.items():
-                rtd_lsts[node.worker].append(name)
+            for name in node_lst:
+                rtd_lsts[self.nodes[name].worker].append(name)
             for worker, names in rtd_lsts.items():
                 worker.init_routing(','.join(names), bird_conf)
 
-        for i in range(30):
-            print(f'\r{i} / 30', end=' ')
-            time.sleep(1)
+        time.sleep(wait_seconds)
         print("Routing started!")
 
     def _worker_for_node(self, node):
@@ -558,12 +568,15 @@ class StarryNet():
         return {}
 
     # static information
+    def _topology_index(self, t):
+        return min(max(int(t // self.step), 0), len(self.changes_t) - 1)
+
     def get_distance(self, node1, node2, t):
         node1, node2 = self.nodes.get(node1), self.nodes.get(node2)
         if node1 is None or node2 is None:
             return None
         
-        tid = t // self.step
+        tid = self._topology_index(t)
         xyz1 = node1.cbf_t[tid] if tid < len(node1.cbf_t) else node1.cbf_t[-1]
         xyz2 = node2.cbf_t[tid] if tid < len(node2.cbf_t) else node2.cbf_t[-1]
         dx, dy, dz = xyz1[0] - xyz2[0], xyz1[1] - xyz2[1], xyz1[2] - xyz2[2]
@@ -574,7 +587,7 @@ class StarryNet():
         if node is None:
             return []
         
-        tid = t // self.step
+        tid = self._topology_index(t)
         return list(node.links_t[tid].keys())
 
     def get_GSes(self, node, t):
@@ -582,7 +595,7 @@ class StarryNet():
         if node is None:
             return []
         
-        tid = t // self.step
+        tid = self._topology_index(t)
         GSes = []
         for dst in node.links_t[tid]:
             dst_node = self.nodes[dst]
@@ -595,7 +608,7 @@ class StarryNet():
         if node is None:
             return None
 
-        tid = t // self.step
+        tid = self._topology_index(t)
         return node.cbf_t[tid] if tid < len(node.cbf_t) else node.cbf_t[-1]
 
     def get_IP(self, node):
@@ -639,6 +652,8 @@ class StarryNet():
         self._set_event_result(event, result=result)
 
     def set_damage(self, damaging_ratio, t):
+        if not 0 <= damaging_ratio <= 1:
+            raise ValueError('damaging_ratio must be between 0 and 1')
         return self._queue_event(
             'damage',
             t,
@@ -649,16 +664,16 @@ class StarryNet():
         damaging_ratio = event.params['damaging_ratio']
         damage_lsts = {worker: [] for worker in self.worker_lst}
         cur_num = len(self.undamaged_lst)
-        need_damage_num = min(len(self.total_sat_lst) * damaging_ratio, cur_num)
-        while cur_num - len(self.undamaged_lst) < need_damage_num and self.undamaged_lst:
-            sat = self.undamaged_lst.pop(
-                random.randint(0, len(self.undamaged_lst) - 1)
-            )
+        need_damage_num = min(math.ceil(len(self.total_sat_lst) * damaging_ratio), cur_num)
+        chosen = self.random.sample(self.undamaged_lst, need_damage_num)
+        for sat in chosen:
             worker = self.nodes[sat].worker
             damage_lsts[worker].append(sat)
         for worker, lst in damage_lsts.items():
             if lst:
                 worker.damage_nodes(lst)
+        chosen_set = set(chosen)
+        self.undamaged_lst = [sat for sat in self.undamaged_lst if sat not in chosen_set]
         machine_map = {}
         for mid, worker in enumerate(self.worker_lst):
             if damage_lsts[worker]:
@@ -668,6 +683,8 @@ class StarryNet():
             result={
                 'damaged_nodes': sum(len(lst) for lst in damage_lsts.values()),
                 'machines': machine_map,
+                'seed': self.random_seed,
+                'satellites': chosen,
             },
         )
 
@@ -842,48 +859,28 @@ class StarryNet():
             )
 
     def start_emulation(self):
-        start_time = time.time()
-        print('Tick event at 0 s')
-        self._event(0)
-
-        tid = 1
-        while tid < len(self.changes_t):
-            t = tid * self.step
-            target_time = start_time + t
-
-            now = time.time()
-            if now < target_time:
-                sleep_time = target_time - now
-                print('Sleeping', sleep_time, 's until', t, 's')
-                time.sleep(sleep_time)
-
-            start = time.time()
-            print("\nUpdate networks using pre-computed topology...")
-
-            network_change = self.changes_t[tid]
-            network_change['isl_bw'] = str(self.sat_bandwidth)
-            network_change['isl_loss'] = str(self.sat_loss)
-            network_change['gsl_bw'] = str(self.sat_ground_bandwidth)
-            network_change['gsl_loss'] = str(self.sat_ground_loss)
-
-            conn_threads = []
-            for worker in self.worker_lst:
-                thread = threading.Thread(
-                    target=worker.update_network,
-                    args=(network_change,)
-                )
-                thread.start()
-                conn_threads.append(thread)
-            for thread in conn_threads:
-                thread.join()
-            update_end = time.time()
-
-            print("Trigger events at", t, "s ...")
+        start_time = time.monotonic()
+        # Include scheduled event times even when they lie between topology ticks.
+        times = sorted(set(range(0, self.duration, self.step)) |
+                       {event.time for event in self.events})
+        for t in times:
+            target = start_time + t
+            time.sleep(max(0, target - time.monotonic()))
+            begin = time.monotonic()
+            lateness = max(0, begin - target)
+            if self.dynamic_topology and t > 0 and t % self.step == 0:
+                self._apply_network_update(self.changes_t[t // self.step], t)
+            updated = time.monotonic()
             self._event(t)
-            end = time.time()
-            elapsed = end - start
-            print(elapsed, "s elapsed,", update_end-start, "s for network update")
-            tid += 1
+            elapsed = time.monotonic() - begin
+            record = {'time': t, 'lateness_s': lateness,
+                      'network_update_s': updated - begin, 'elapsed_s': elapsed,
+                      'overrun': elapsed > self.step or lateness > self.step}
+            self.tick_history.append(record)
+            print(f'Tick {t}s: update={record["network_update_s"]:.3f}s, '
+                  f'late={lateness:.3f}s, overrun={record["overrun"]}')
+        # A duration of 10 seconds really runs for 10 seconds, including the last slot.
+        time.sleep(max(0, start_time + self.duration - time.monotonic()))
 
     def clean(self):
         print("Removing containers and links...")

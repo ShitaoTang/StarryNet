@@ -706,7 +706,7 @@ static PyObject* pynetlink_traffic_control(PyObject* self, PyObject* args) {
         }
     } else {
         if (sscanf(rate_str, "%lf", &rate_value) == 1) {
-            rate_Bps = (uint64_t)rate_value * (1000000000 / 8);
+            rate_Bps = (uint64_t)(rate_value * (1000000000.0 / 8));
         }
     }
 

@@ -11,7 +11,7 @@ def _bound_gsl(antenna_elevation, altitude):
     a = 6371 * np.cos(np.radians(90 + antenna_elevation))
     return a + np.sqrt(np.square(a) + np.square(altitude) + 2 * altitude * 6371)
 
-def _gsl_least_delay(topo_t_shell, gs_cbf, antenna_num, antenna_elevation, shell_lst):
+def _gsl_least_delay(topo_t_shell, gs_cbf, antenna_num, antenna_elevation, shell_lst, delay_multiplier=1.0):
     gsls_t_shell = [] # [[[ [gsl] for every gs] for every ts] for every shell]
     for shell_id, (name_lst, sat_cbf_t, sat_lla_t, isls_t) in enumerate(topo_t_shell):
         altitude = shell_lst[shell_id]['altitude']
@@ -33,7 +33,7 @@ def _gsl_least_delay(topo_t_shell, gs_cbf, antenna_num, antenna_elevation, shell
                 gsls.append([
                     # (sat_id, delay in ms)
                     (name_lst[sat_indices[sat]],
-                    gs_dist[sat] / (17.31 / 29.5 * 299792.458) * 1000)
+                    gs_dist[sat] / 299792.458 * 1000 * delay_multiplier)
                     for sat in sorted_sat[:antenna_num]
                 ])
             gsls_t.append(gsls)
@@ -46,11 +46,13 @@ def _gsl_least_delay(topo_t_shell, gs_cbf, antenna_num, antenna_elevation, shell
     ]
     for t, gsls in enumerate(gsls_t):
         for gid, gsl_lst in enumerate(gsls):
+            # A real ground station locks onto whichever
+            # satellites are closest, whichever shell.
+            candidates = []
             for shell_id in range(len(gsls_t_shell)):
-                for sat_name, delay in gsls_t_shell[shell_id][t][gid]:
-                    if len(gsl_lst) >= antenna_num:
-                        break
-                    gsl_lst.append((sat_name, delay))
+                candidates.extend(gsls_t_shell[shell_id][t][gid])
+            candidates.sort(key=lambda item: item[1])
+            gsl_lst.extend(candidates[:antenna_num])
     return gsls_t
 
 def to_cbf(lat_long):# the xyz coordinate system.
@@ -72,7 +74,7 @@ def _sat_name(shell_id, orbit_id, sat_id):
 def _gs_name(gid):
     return f'GS{gid}'
 
-def _isl_grid(sat_cbf_t, shell_id, orbit_num, sat_num):
+def _isl_grid(sat_cbf_t, shell_id, orbit_num, sat_num, delay_multiplier=1.0):
     # [[ [isl] for every satellite] for every t]
     isls_lst_t = []
 
@@ -80,9 +82,9 @@ def _isl_grid(sat_cbf_t, shell_id, orbit_num, sat_num):
     down_cbf_t = np.roll(sat_cbf_t, -1, 2)
     right_cbf_t = np.roll(sat_cbf_t, -1, 1)
     delay_down_t = np.sqrt(np.sum(np.square(sat_cbf_t - down_cbf_t), -1)) / (
-        17.31 / 29.5 * 299792.458) * 1000  # ms
+        299792.458) * 1000 * delay_multiplier  # ms
     delay_right_t = np.sqrt(np.sum(np.square(sat_cbf_t - right_cbf_t), -1)) / (
-        17.31 / 29.5 * 299792.458) * 1000  # ms
+        299792.458) * 1000 * delay_multiplier  # ms
     for delay_down, delay_right in zip(delay_down_t, delay_right_t):
         isls_lst = []
         for oid in range(orbit_num):
@@ -96,31 +98,34 @@ def _isl_grid(sat_cbf_t, shell_id, orbit_num, sat_num):
 
                 isls = []
                 # to avoid duplication at small scale
-                if sat_num > 2 and down_sid > 0:
+                if sat_num > 2 or (sat_num == 2 and sid == 0):
                     # (sat_name, delay in ms)
                     isls.append((_sat_name(shell_id, down_oid, down_sid), delay_down[oid, sid]))
-                if orbit_num > 2 and right_oid > 0:
+                if orbit_num > 2 or (orbit_num == 2 and oid == 0):
                     isls.append((_sat_name(shell_id, right_oid, right_sid), delay_right[oid, sid]))
                 isls_lst.append(isls)
         isls_lst_t.append(isls_lst)
     return isls_lst_t
 
-def _topo_walker_delta(dir, duration, step, shell_lst):
-    ts_total = int(duration / step)
+def _topo_walker_delta(dir, duration, step, shell_lst, *,
+                       start_time: datetime.datetime, delay_multiplier=1.0):
+    ts_total = len(range(0, duration, step))
     topo_t_shell = []
     ts = load.timescale()
-    since = datetime.datetime(1949, 12, 31, 0, 0, 0)
-    start = datetime.datetime(2020, 1, 1, 0, 0, 0)
-    epoch = (start - since).days
+    since = datetime.datetime(1949, 12, 31, tzinfo=datetime.timezone.utc)
+    epoch = (start_time - since).total_seconds() / 86400
     GM = 3.9860044e14
     R = 6371393
-    F = 18
-    ts_lst = [i * step for i in range(ts_total)]
+    t_ts = ts.from_datetimes([start_time + datetime.timedelta(seconds=i * step)
+                             for i in range(ts_total)])
     for i, shell in enumerate(shell_lst):
         inclination = shell['inclination'] * 2 * np.pi / 360
         altitude = shell['altitude'] * 1000
         mean_motion = np.sqrt(GM / (R + altitude)**3) * 60
         orbit_number, sat_number = shell['orbit'], shell['sat']
+        F = shell.get('phase_shift', shell.get('Phase shift', 0))
+        if orbit_number <= 0 or sat_number <= 0 or not 0 <= F < orbit_number:
+            raise ValueError('Orbit/satellite counts must be positive and 0 <= Phase shift < Orbits')
         num_of_sat = orbit_number * sat_number
 
         sat_lla_t = np.zeros((ts_total, orbit_number * sat_number, 3))
@@ -146,8 +151,6 @@ def _topo_walker_delta(dir, duration, step, shell_lst):
                     raan,  # nodeo: right ascension of ascending node (radians)
                 )
                 sat = EarthSatellite.from_satrec(satrec, ts)
-                cur = datetime.datetime(2022, 1, 1, 1, 0, 0)
-                t_ts = ts.utc(*cur.timetuple()[:5], ts_lst)  # [:4]:minute，[:5]:second
                 geocentric = sat.at(t_ts)
                 subpoint = wgs84.subpoint(geocentric)
                 # list: [subpoint.latitude.degrees] [subpoint.longitude.degrees] [subpoint.elevation.km]
@@ -166,31 +169,37 @@ def _topo_walker_delta(dir, duration, step, shell_lst):
                 f.write('%s:%f,%f,%f\n' % (name, lla[0], lla[1], lla[2]))
             f.close()
         sat_cbf_t = to_cbf(sat_lla_t)
-        isls_t = _isl_grid(sat_cbf_t, i, orbit_number, sat_number)
+        isls_t = _isl_grid(sat_cbf_t, i, orbit_number, sat_number, delay_multiplier)
 
         topo_t_shell.append((name_lst, sat_cbf_t, sat_lla_t, isls_t))
     return topo_t_shell
 
-def _topo_arbitrary(dir, duration, step, shell_lst):
+def _topo_arbitrary(dir, duration, step, shell_lst, delay_multiplier=1.0):
     topo_t_shell = []
+    slot_count = len(range(0, duration, step))
     for i, shell in enumerate(shell_lst):
         name_lst = []
         sat_cbf_t = []
+        sat_lla_t = []
         isls_t = []
-        for t, slot in enumerate(shell['timeslots']):
+        if len(shell['timeslots']) < slot_count:
+            raise ValueError('Arbitrary topology needs one timeslot per topology step')
+        for t, slot in enumerate(shell['timeslots'][:slot_count]):
             sat_lla = []
             sat_names = []
-            pos_dir = os.path.join(dir, shell['name'], 'position')
+            pos_dir = os.path.join(dir, f'shell{i}', 'position')
             os.makedirs(pos_dir, exist_ok=True)
             f = open(os.path.join(pos_dir, '%d.txt' % (t + 1)), 'w')
             for sid, node in enumerate(slot['position']):
-                print(node)
                 lla = (node['latitude'], node['longitude'], node['altitude'])
                 sat_lla.append(lla)
                 name = f'SH{i+1}SAT{sid+1}'
                 f.write(name + (':%f,%f,%f\n' % lla))
                 sat_names.append(name)
             f.close()
+            if not sat_lla:
+                raise ValueError('An arbitrary shell must contain at least one satellite')
+            sat_lla_t.append(sat_lla)
             sat_cbf = to_cbf(sat_lla)   # np array, sat_num * 3
             sat_cbf_t.append(sat_cbf)
 
@@ -200,14 +209,20 @@ def _topo_arbitrary(dir, duration, step, shell_lst):
                 raise RuntimeError("satellites change between slots!")
 
             isls = [list() for _ in range(len(name_lst))]
+            edges = set()
             for link in slot['links']:
                 sid1, sid2 = link['sat1'], link['sat2']
                 if sid1 > sid2:
                     sid1, sid2 = sid2, sid1
-                delay = np.sqrt(np.sum(np.square(sat_cbf[sid1] - sat_cbf[sid2])))
+                if not 0 <= sid1 < sid2 < len(name_lst):
+                    raise ValueError('Invalid arbitrary satellite link')
+                if (sid1, sid2) in edges:
+                    raise ValueError('Duplicate arbitrary satellite link')
+                edges.add((sid1, sid2))
+                delay = np.linalg.norm(sat_cbf[sid1] - sat_cbf[sid2]) / 299792.458 * 1000 * delay_multiplier
                 isls[sid1].append((name_lst[sid2], delay))
             isls_t.append(isls)
-        topo_t_shell.append((shell['name'], name_lst, sat_cbf_t, isls_t))        
+        topo_t_shell.append((name_lst, np.array(sat_cbf_t), np.array(sat_lla_t), isls_t))
     return topo_t_shell
 
 def load_pos(path):
@@ -259,6 +274,9 @@ class Observer:
         self.link_policy = sn_args.link_policy
         self.step = sn_args.step
         self.duration = sn_args.duration
+        self.dynamic_topology = sn_args.dynamic_topology
+        self.start_time = sn_args.start_time
+        self.delay_multiplier = sn_args.delay_multiplier
         self.gs_lat_long = gs_lat_long
         self.antenna_number = antenna_number
         self.antenna_elevation = antenna_elevation
@@ -273,13 +291,23 @@ class Observer:
         Returns:
             dict: Topology data and updates
         """
-        sat_t_shell = topo_styles[self.link_style](self.data_dir, self.duration, self.step, self.shell_lst)
+        duration = self.duration if self.dynamic_topology else self.step
+        if self.link_style == 'Grid':
+            sat_t_shell = _topo_walker_delta(self.data_dir, duration, self.step,
+                                            self.shell_lst, start_time=self.start_time,
+                                            delay_multiplier=self.delay_multiplier)
+        elif self.link_style == 'Arbitrary':
+            sat_t_shell = _topo_arbitrary(self.data_dir, duration, self.step,
+                                         self.shell_lst, self.delay_multiplier)
+        else:
+            raise ValueError(f'Unsupported Satellite link style: {self.link_style}')
         if gs_links:
             gsls_t = gs_links
         else:
             gsls_t = gsl_styles[self.link_policy](
                 sat_t_shell, to_cbf(self.gs_lat_long),
-                self.antenna_number, self.antenna_elevation, self.shell_lst
+                self.antenna_number, self.antenna_elevation, self.shell_lst,
+                self.delay_multiplier
         )
         
         return sat_t_shell, (
