@@ -160,8 +160,9 @@ class Node:
 
     def _root_command(self, command):
         pid = str(self.pid)
+        root = f'/proc/{pid}/root'
         return ('nsenter', '-t', pid, '-m', '-u', '-i', '-n', '-p',
-                f'--root=/proc/{pid}/root', '--wdns=/', '--', *command)
+                f'--root={root}', f'--wd={root}', '--', *command)
 
     def run_in_root(self, command, *args, **kwargs):
         """Launch a process in the satellite namespaces with its root and cwd."""

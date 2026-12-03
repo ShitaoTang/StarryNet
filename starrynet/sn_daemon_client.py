@@ -215,6 +215,15 @@ class SSHDaemonClient:
             raise RuntimeError(f'Network inspection failed: {response.get("message")}')
         return response['result']
 
+    def update_pod_routes(self, cluster_cidr, satellites):
+        response = self._send_command_via_ssh({
+            'c': 'update_pod_routes',
+            'p': {'cluster_cidr': cluster_cidr, 'satellites': satellites},
+        })
+        if response.get('status') != 'success':
+            raise RuntimeError(f'Pod route update failed: {response.get("message")}')
+        return response['result']
+
     def update_network(self, link_updates: dict):
         """Update network with link changes sent directly
 

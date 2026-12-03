@@ -455,6 +455,8 @@ class OrchestraterDaemon:
                 result = self._handle_config(params)
             elif cmd_type == 'network_state':
                 result = self._get_context().inspect_network()
+            elif cmd_type == 'update_pod_routes':
+                result = self._handle_pod_routes(params)
             elif cmd_type == 'nodes':
                 result = self._handle_nodes(params)
             elif cmd_type == 'damage':
@@ -772,6 +774,28 @@ class OrchestraterDaemon:
             "task": self._task_to_dict(task),
             "output": content,
         }
+
+    def _handle_pod_routes(self, params):
+        from .pod_network import configure_pod_routes
+
+        context = self._get_context()
+        satellites = params['satellites']
+        unknown = set(satellites) - context.nodes.keys()
+        if unknown:
+            raise ValueError(f'Pod route batch contains non-local nodes: {sorted(unknown)}')
+
+        report = {'applied': [], 'errors': []}
+        for name, entry in satellites.items():
+            try:
+                configure_pod_routes(
+                    context.nodes[name], cluster_cidr=params['cluster_cidr'],
+                    pod_cidr=entry['pod_cidr'], routes=entry['routes'],
+                )
+                report['applied'].append(name)
+            except Exception as exc:
+                detail = getattr(exc, 'stderr', None) or str(exc)
+                report['errors'].append({'satellite': name, 'error': detail.strip()[:512]})
+        return report
 
     def _handle_update_network_batch(self, params):
         context = self._get_context()

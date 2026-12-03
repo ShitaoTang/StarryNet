@@ -1,5 +1,6 @@
 """IPv4 Pod networking over explicitly selected StarryNet links."""
 
+from collections import deque
 from ipaddress import IPv4Address, IPv4Network
 import json
 import subprocess
@@ -38,23 +39,66 @@ def cni_config(pod_cidr):
     }
 
 
+def plan_pod_routes(links, *, cluster_cidr, pod_cidrs):
+    """Plan minimum-hop Pod routes from a satellite-only link snapshot."""
+    pool = IPv4Network(cluster_cidr)
+    subnets = {}
+    for name, cidr in pod_cidrs.items():
+        if name not in links:
+            raise ValueError(f"unknown Pod satellite {name!r}")
+        subnet = _pod_subnet(cidr)
+        if subnet == pool or not subnet.subnet_of(pool) or any(
+            subnet.overlaps(existing) for existing in subnets.values()
+        ):
+            raise ValueError("Pod subnets must be disjoint and smaller than the cluster CIDR")
+        subnets[name] = subnet
+
+    # Keep only reciprocal IPv4 links. The gateway is the peer end's IP.
+    neighbors = {}
+    for source, peers in links.items():
+        neighbors[source] = {}
+        for peer, local in sorted(peers.items()):
+            if peer == source or peer not in links or source not in links[peer]:
+                continue
+            remote = links[peer][source]
+            if local is not None and remote is not None and local.network == remote.network:
+                if local.ip != remote.ip:
+                    neighbors[source][peer] = str(remote.ip)
+
+    plan = {name: {} for name in links}
+    for dst, subnet in subnets.items():
+        # Start at the destination. The edge back toward the BFS root is
+        # each satellite's first hop, including for satellites without Pods.
+        visited = {dst}
+        queue = deque([dst])
+        while queue:
+            peer = queue.popleft()
+            for source in neighbors[peer]:
+                if source in visited:
+                    continue
+                visited.add(source)
+                queue.append(source)
+                plan[source][str(subnet)] = (peer, neighbors[source][peer])
+    return plan
+
+
 def configure_pod_routes(satellite, *, cluster_cidr, pod_cidr, routes):
-    """Configure the Pod bridge and routes on the satellite's Worker.
+    """Configure routes and an optional Pod bridge on the satellite's Worker.
 
     Pass the full map of remote CIDRs to (link name, peer IPv4). Omitted
     prefixes become unreachable. Keep CIDRs fixed and serialize link updates.
     """
     pool = IPv4Network(cluster_cidr)
-    local = _pod_subnet(pod_cidr)
-    if not local.subnet_of(pool) or local == pool:
+    local = None if pod_cidr is None else _pod_subnet(pod_cidr)
+    if local is not None and (not local.subnet_of(pool) or local == pool):
         raise ValueError("the local Pod subnet must be smaller than the cluster CIDR")
 
     paths = {}
     for cidr, (peer, gateway) in routes.items():
         network = _pod_subnet(cidr)
-        if not network.subnet_of(pool) or network.overlaps(local) or any(
-            network.overlaps(existing) for existing in paths
-        ):
+        if (network == pool or not network.subnet_of(pool)
+                or (local is not None and network.overlaps(local))
+                or any(network.overlaps(existing) for existing in paths)):
             raise ValueError("remote Pod subnets must be disjoint and inside the cluster CIDR")
         link = satellite.peer2link.get(peer)
         gateway = IPv4Address(gateway)
@@ -101,17 +145,20 @@ def configure_pod_routes(satellite, *, cluster_cidr, pod_cidr, routes):
             raise RuntimeError("Pod routing table contains a route owned by another caller")
         previous.add(IPv4Network(row["dst"]))
 
-    gateway = str(local.network_address + 1)
-    bridges = json.loads(ip("-j", "link", "show", "type", "bridge"))
-    if any(row["ifname"] == BRIDGE for row in bridges):
-        addresses = json.loads(ip("-4", "-j", "address", "show", "dev", BRIDGE))
-        if any((addr["local"], addr["prefixlen"]) != (gateway, local.prefixlen)
-               for device in addresses for addr in device.get("addr_info", [])):
-            raise RuntimeError("Pod bridge already has a different IPv4 address")
-    else:
-        ip("link", "add", BRIDGE, "type", "bridge")
-    ip("link", "set", BRIDGE, "up")
-    ip("-4", "address", "replace", f"{gateway}/{local.prefixlen}", "dev", BRIDGE)
+    desired = dict(paths)
+    if local is not None:
+        gateway = str(local.network_address + 1)
+        bridges = json.loads(ip("-j", "link", "show", "type", "bridge"))
+        if any(row["ifname"] == BRIDGE for row in bridges):
+            addresses = json.loads(ip("-4", "-j", "address", "show", "dev", BRIDGE))
+            if any((addr["local"], addr["prefixlen"]) != (gateway, local.prefixlen)
+                   for device in addresses for addr in device.get("addr_info", [])):
+                raise RuntimeError("Pod bridge already has a different IPv4 address")
+        else:
+            ip("link", "add", BRIDGE, "type", "bridge")
+        ip("link", "set", BRIDGE, "up")
+        ip("-4", "address", "replace", f"{gateway}/{local.prefixlen}", "dev", BRIDGE)
+        desired[local] = ("dev", BRIDGE, "scope", "link", "src", gateway)
 
     route = ("-4", "route")
     selectors = ("table", table, "proto", protocol)
@@ -120,7 +167,6 @@ def configure_pod_routes(satellite, *, cluster_cidr, pod_cidr, routes):
     if not own:
         ip("-4", "rule", "add", "priority", priority, "to", str(pool), "lookup", table)
 
-    desired = {local: ("dev", BRIDGE, "scope", "link", "src", gateway), **paths}
     for subnet in sorted(previous - set(desired) - {pool}):
         ip(*route, "del", str(subnet), *selectors)
     for subnet, args in sorted(desired.items()):

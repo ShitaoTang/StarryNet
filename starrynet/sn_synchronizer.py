@@ -83,6 +83,9 @@ class StarryNet():
         self.random_seed = sn_args.random_seed
         self.random = random.Random(self.random_seed)
         self.network_history = []
+        self.pod_route_history = []
+        self._pod_routing = None
+        self._active_topology_time = None
         self.tick_history = []
         self.sat_bandwidth = sn_args.sat_bandwidth
         self.sat_ground_bandwidth = sn_args.sat_ground_bandwidth
@@ -378,6 +381,7 @@ class StarryNet():
         self.config_json = assign_obj
 
     def create_nodes(self):
+        self._active_topology_time = None
         print('Initializing nodes ...')
         begin = time.time()
         self.undamaged_lst = list()
@@ -427,7 +431,59 @@ class StarryNet():
         errors = [record for record in records if record['errors']]
         if errors:
             raise RuntimeError(f'Network update failed at {t}s: {errors}')
+        self._active_topology_time = t
+        if self._pod_routing is not None:
+            self.sync_pod_routes()
         return records
+
+    def enable_pod_routing(self, *, cluster_cidr, pod_cidrs):
+        """Opt in to automatic Pod routing for fixed per-satellite subnets."""
+        cluster_cidr = str(cluster_cidr)
+        pod_cidrs = {name: str(cidr) for name, cidr in pod_cidrs.items()}
+        if not pod_cidrs:
+            raise ValueError('Pod routing needs at least one satellite subnet')
+        settings = (cluster_cidr, pod_cidrs)
+        if self._pod_routing is not None and self._pod_routing != settings:
+            raise ValueError('Pod CIDRs must remain fixed for this simulation')
+        self.plan_pod_routes(cluster_cidr=cluster_cidr, pod_cidrs=pod_cidrs, t=0)
+        self._pod_routing = settings
+        if self._active_topology_time is not None:
+            self.sync_pod_routes()
+
+    def sync_pod_routes(self):
+        """Apply the current Pod route plan, or retry a failed route batch."""
+        t = self._active_topology_time
+        if self._pod_routing is None or t is None:
+            raise RuntimeError('Enable Pod routing and apply the satellite topology first')
+        cluster_cidr, pod_cidrs = self._pod_routing
+        unavailable = set(self.total_sat_lst) - set(self.undamaged_lst)
+        plan = self.plan_pod_routes(cluster_cidr=cluster_cidr, pod_cidrs=pod_cidrs,
+                                    t=t, unavailable=unavailable)
+        batches = defaultdict(dict)
+        for name, routes in plan.items():
+            worker = self.nodes[name].worker
+            if worker is None:
+                raise RuntimeError(f'No Worker owns satellite {name}')
+            batches[worker][name] = {'pod_cidr': pod_cidrs.get(name), 'routes': routes}
+
+        reports = []
+        workers = [(mid, worker) for mid, worker in enumerate(self.worker_lst) if worker in batches]
+        with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+            futures = [(mid, worker, pool.submit(worker.update_pod_routes, cluster_cidr, batches[worker]))
+                       for mid, worker in workers]
+            for mid, worker, future in futures:
+                try:
+                    result = future.result()
+                    if not result['errors'] and set(result['applied']) != set(batches[worker]):
+                        raise RuntimeError('Worker did not acknowledge every satellite')
+                    reports.append(dict(worker=mid, time=t, **result))
+                except Exception as exc:
+                    reports.append({'worker': mid, 'time': t, 'errors': [str(exc)]})
+        self.pod_route_history.extend(reports)
+        failed = [report for report in reports if report['errors']]
+        if failed:
+            raise RuntimeError(f'Pod route update failed at {t}s: {failed}')
+        return reports
 
     def run_routing_daemon(self, bird_conf_path, node_lst='all', wait_seconds=None):
         wait_seconds = self.routing_wait if wait_seconds is None else wait_seconds
@@ -571,6 +627,20 @@ class StarryNet():
     def _topology_index(self, t):
         return min(max(int(t // self.step), 0), len(self.changes_t) - 1)
 
+    def plan_pod_routes(self, *, cluster_cidr, pod_cidrs, t, unavailable=()):
+        """Compute next hops at simulation time t without applying routes."""
+        from .pod_network import plan_pod_routes
+
+        index = self._topology_index(t)
+        satellites = {name: node for name, node in self.nodes.items()
+                      if node.node_type == NodeType.SAT}
+        links = {
+            name: {peer: link.addr4 for peer, link in node.links_t[index].items()
+                   if peer in satellites and peer not in unavailable and name not in unavailable}
+            for name, node in satellites.items()
+        }
+        return plan_pod_routes(links, cluster_cidr=cluster_cidr, pod_cidrs=pod_cidrs)
+
     def get_distance(self, node1, node2, t):
         node1, node2 = self.nodes.get(node1), self.nodes.get(node2)
         if node1 is None or node2 is None:
@@ -674,6 +744,8 @@ class StarryNet():
                 worker.damage_nodes(lst)
         chosen_set = set(chosen)
         self.undamaged_lst = [sat for sat in self.undamaged_lst if sat not in chosen_set]
+        if chosen and self._pod_routing is not None:
+            self.sync_pod_routes()
         machine_map = {}
         for mid, worker in enumerate(self.worker_lst):
             if damage_lsts[worker]:
@@ -695,6 +767,8 @@ class StarryNet():
         for worker in self.worker_lst:
             worker.recover_nodes()
         self.undamaged_lst = self.total_sat_lst.copy()
+        if self._pod_routing is not None:
+            self.sync_pod_routes()
         self._set_event_result(event, result={'recovered': True})
 
     def set_static_route(self, src, dst, next_hop, t):
@@ -886,4 +960,5 @@ class StarryNet():
         print("Removing containers and links...")
         for worker in self.worker_lst:
             worker.clean()
+        self._active_topology_time = None
         print("All containers and links removed.")
