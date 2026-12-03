@@ -1,9 +1,12 @@
 """Start a K3s Agent inside an existing StarryNet satellite."""
 
 from ipaddress import IPv4Address
+import json
 from pathlib import PurePosixPath
 import re
 from urllib.parse import urlsplit
+
+from .pod_network import cni_config
 
 
 # Node.run_in_cgroup has already made this mount namespace private. Mounting
@@ -39,6 +42,13 @@ mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm
 phase=kmsg
 touch /dev/kmsg
 mount --bind /dev/null /dev/kmsg
+phase=cni
+if [ -n "$1" ]; then
+    mkdir -p /etc/cni/net.d
+    mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /etc/cni/net.d
+    printf '%s\n' "$1" > /etc/cni/net.d/10-starrynet.conflist
+fi
+shift
 unset INVOCATION_ID NOTIFY_SOCKET
 umask 022
 phase=exec
@@ -57,16 +67,11 @@ def _satellite_path(value, field):
 
 def start_agent(satellite, *, cgroup, server, node_name, node_ip,
                 binary="/usr/local/bin/k3s", token_file="/etc/rancher/k3s/join-token",
-                data_dir="/var/lib/rancher/k3s", **process_options):
-    """Start an Agent in a satellite and return its subprocess handle.
+                data_dir="/var/lib/rancher/k3s", pod_cidr=None, **process_options):
+    """Start a K3s Agent in a satellite and return its process handle.
 
-    The caller supplies a reachable HTTPS K3s Server, a delegated cgroup and
-    a satellite root containing the K3s binary, token file and Linux tools
-    (including mount, unshare and setpriv). For offline registration, the
-    caller stages the matching runtime and air-gap images in the data dir.
-    The caller also supplies the satellite address and prepares any CNI
-    configuration required by the Server. Confirm registration via the API
-    Server and manage shutdown using the process handle and delegated scope.
+    Requires a reachable Server, a delegated cgroup, and a prepared satellite
+    root. With pod_cidr, disable Flannel and prepare CNI plugins and Pod routes.
     """
     endpoint = urlsplit(server)
     if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
@@ -84,8 +89,9 @@ def start_agent(satellite, *, cgroup, server, node_name, node_ip,
     token_file = _satellite_path(token_file, "token_file")
     data_dir = _satellite_path(data_dir, "data_dir")
 
+    network = "" if pod_cidr is None else json.dumps(cni_config(pod_cidr))
     command = (
-        "sh", "-ec", _AGENT_SETUP, "starrynet-k3s-agent",
+        "sh", "-ec", _AGENT_SETUP, "starrynet-k3s-agent", network,
         binary, "agent", "--config", "/dev/null",
         "--server", server, "--token-file", token_file,
         "--node-name", node_name, "--node-ip", node_ip,
