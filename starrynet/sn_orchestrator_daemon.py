@@ -17,6 +17,7 @@ from typing import Dict, Optional, Any
 
 import paramiko
 from .sn_orchestrator import OrchestratorContext
+from .k3s_worker import SatelliteAgents
 
 MSG_MAX_SIZE = 10 * 1024 * 1024  # 10MB
 
@@ -88,6 +89,7 @@ class OrchestraterDaemon:
     def __init__(self, workdir=None, machine_id=0, log_level=logging.WARNING,
                  port=DEFAULT_PORT, username='starrynet', password='123456'):
         self.workdir = workdir or os.path.curdir
+        self.k3s_agents = SatelliteAgents(self.workdir)
         self.machine_id = machine_id
         self.port = port
         self.username = username
@@ -257,6 +259,7 @@ class OrchestraterDaemon:
 
         # Tear down containers/links so netns + vxlan (VNI) are actually freed.
         try:
+            self.k3s_agents.stop()
             context = getattr(self, 'orchestrator_context', None)
             if context is not None:
                 context.clean()
@@ -455,6 +458,11 @@ class OrchestraterDaemon:
                 result = self._handle_config(params)
             elif cmd_type == 'network_state':
                 result = self._get_context().inspect_network()
+            elif cmd_type == 'start_k3s_agents':
+                result = self._handle_start_k3s(params)
+            elif cmd_type == 'stop_k3s_agents':
+                self.k3s_agents.stop()
+                result = {}
             elif cmd_type == 'update_pod_routes':
                 result = self._handle_pod_routes(params)
             elif cmd_type == 'nodes':
@@ -530,6 +538,8 @@ class OrchestraterDaemon:
             raise Exception(f"Configuration loading failed: {e}")
 
     def _handle_nodes(self, params):
+        if self.k3s_agents.agents:
+            raise RuntimeError('Stop managed K3s Agents before recreating satellites')
         try:
             context = self._get_context()
 
@@ -691,6 +701,7 @@ class OrchestraterDaemon:
 
     def _handle_clean(self, params):
         try:
+            self.k3s_agents.stop()
             context = self._get_context()
             context.clean()
             with self.task_lock:
@@ -774,6 +785,24 @@ class OrchestraterDaemon:
             "task": self._task_to_dict(task),
             "output": content,
         }
+
+    def _handle_start_k3s(self, params):
+        context = self._get_context()
+        satellites = params['satellites']
+        unknown = set(satellites) - context.nodes.keys()
+        if unknown:
+            raise ValueError(f'Agent batch contains non-local nodes: {sorted(unknown)}')
+        report = {'started': {}, 'errors': []}
+        for name, spec in satellites.items():
+            try:
+                report['started'][name] = self.k3s_agents.start(
+                    context.nodes[name], server=params['server'],
+                    assets_dir=params['assets_dir'], cgroup_parent=params['cgroup_parent'],
+                    **spec,
+                )
+            except Exception as error:
+                report['errors'].append({'satellite': name, 'error': str(error)})
+        return report
 
     def _handle_pod_routes(self, params):
         from .pod_network import configure_pod_routes

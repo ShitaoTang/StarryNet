@@ -43,12 +43,19 @@ phase=kmsg
 touch /dev/kmsg
 mount --bind /dev/null /dev/kmsg
 phase=cni
+if [ -n "$2" ]; then
+    # Resolve /opt inside the satellite even when its lower root has a symlink.
+    cni_target=$(readlink -m /opt/cni/bin)
+    mkdir -p "$cni_target"
+    mount --bind "$2" "$cni_target"
+    mount -o remount,bind,ro "$cni_target"
+fi
 if [ -n "$1" ]; then
     mkdir -p /etc/cni/net.d
     mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /etc/cni/net.d
     printf '%s\n' "$1" > /etc/cni/net.d/10-starrynet.conflist
 fi
-shift
+shift 2
 unset INVOCATION_ID NOTIFY_SOCKET
 umask 022
 phase=exec
@@ -65,19 +72,23 @@ def _satellite_path(value, field):
     return str(path)
 
 
-def start_agent(satellite, *, cgroup, server, node_name, node_ip,
-                binary="/usr/local/bin/k3s", token_file="/etc/rancher/k3s/join-token",
-                data_dir="/var/lib/rancher/k3s", pod_cidr=None, **process_options):
-    """Start a K3s Agent in a satellite and return its process handle.
-
-    Requires a reachable Server, a delegated cgroup, and a prepared satellite
-    root. With pod_cidr, disable Flannel and prepare CNI plugins and Pod routes.
-    """
+def validate_server(server):
     endpoint = urlsplit(server)
     if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
             or endpoint.path not in {"", "/"} or endpoint.query or endpoint.fragment):
         raise ValueError("server must be an HTTPS origin without credentials")
     _ = endpoint.port  # Reject invalid ports before starting a process.
+
+
+def start_agent(satellite, *, cgroup, server, node_name, node_ip,
+                binary="/usr/local/bin/k3s", token_file="/etc/rancher/k3s/join-token",
+                data_dir="/var/lib/rancher/k3s", pod_cidr=None, cni_bin_dir=None, **process_options):
+    """Start a K3s Agent in a satellite and return its process handle.
+
+    Requires a reachable Server, a delegated cgroup, and a prepared satellite
+    root. With pod_cidr, disable Flannel and prepare CNI plugins and Pod routes.
+    """
+    validate_server(server)
     labels = node_name.split(".")
     if len(node_name) > 253 or any(
         not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
@@ -90,8 +101,9 @@ def start_agent(satellite, *, cgroup, server, node_name, node_ip,
     data_dir = _satellite_path(data_dir, "data_dir")
 
     network = "" if pod_cidr is None else json.dumps(cni_config(pod_cidr))
+    plugins = "" if cni_bin_dir is None else _satellite_path(cni_bin_dir, "cni_bin_dir")
     command = (
-        "sh", "-ec", _AGENT_SETUP, "starrynet-k3s-agent", network,
+        "sh", "-ec", _AGENT_SETUP, "starrynet-k3s-agent", network, plugins,
         binary, "agent", "--config", "/dev/null",
         "--server", server, "--token-file", token_file,
         "--node-name", node_name, "--node-ip", node_ip,

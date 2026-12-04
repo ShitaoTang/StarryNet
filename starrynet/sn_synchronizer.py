@@ -436,6 +436,17 @@ class StarryNet():
             self.sync_pod_routes()
         return records
 
+    def deploy_k3s(self, **options):
+        """Start satellite Agents on the Workers and wait for them to be Ready."""
+        from .k3s_deploy import deploy_agents
+
+        return deploy_agents(self, **options)
+
+    def stop_k3s(self):
+        """Stop Worker-managed Agents while retaining the satellite network."""
+        for worker in self.worker_lst:
+            worker.stop_k3s_agents()
+
     def enable_pod_routing(self, *, cluster_cidr, pod_cidrs):
         """Opt in to automatic Pod routing for fixed per-satellite subnets."""
         cluster_cidr = str(cluster_cidr)

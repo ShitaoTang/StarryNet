@@ -82,8 +82,11 @@ class SSHDaemonClient:
         if not self._connected or not self._client or not self._channel:
             self.connect()
 
-    def _send_command_via_ssh(self, command: Dict[str, Any]):
+    def _send_command_via_ssh(self, command: Dict[str, Any], *, timeout=None):
         self._ensure_connected()
+        channel = self._channel
+        if timeout is not None:
+            channel.settimeout(timeout)
 
         try:
             # Send command as JSON string
@@ -120,6 +123,9 @@ class SSHDaemonClient:
             self.logger.error(f"SSH command failed: {e}")
             self.disconnect()
             raise
+        finally:
+            if timeout is not None and self._channel is channel:
+                channel.settimeout(self.timeout)
 
     def _send_message_with_length_ssh(self, data: str):
         try:
@@ -214,6 +220,21 @@ class SSHDaemonClient:
         if response.get('status') != 'success':
             raise RuntimeError(f'Network inspection failed: {response.get("message")}')
         return response['result']
+
+    def start_k3s_agents(self, *, server, assets_dir, cgroup_parent, satellites):
+        response = self._send_command_via_ssh({
+            'c': 'start_k3s_agents',
+            'p': {'server': server, 'assets_dir': assets_dir,
+                  'cgroup_parent': cgroup_parent, 'satellites': satellites},
+        }, timeout=max(self.timeout, 240 * len(satellites)))
+        if response.get('status') != 'success':
+            raise RuntimeError(f'Agent launch failed: {response.get("message")}')
+        return response['result']
+
+    def stop_k3s_agents(self):
+        response = self._send_command_via_ssh({'c': 'stop_k3s_agents', 'p': {}})
+        if response.get('status') != 'success':
+            raise RuntimeError(f'Agent stop failed: {response.get("message")}')
 
     def update_pod_routes(self, cluster_cidr, satellites):
         response = self._send_command_via_ssh({
