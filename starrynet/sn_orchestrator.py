@@ -329,9 +329,11 @@ class OrchestratorContext:
         # previous run it may still sit in a container netns, which lacks these
         # sysctls. Switch back to the host netns (PID 1's) first.
         _switch_netns(1)
-        _sysctl('net.ipv4.neigh.default.gc_thresh1', '4096')
-        _sysctl('net.ipv4.neigh.default.gc_thresh2', '8192')
-        _sysctl('net.ipv4.neigh.default.gc_thresh3', '16384')
+        # Linux exposes these global thresholds only in the initial network namespace.
+        if os.path.exists('/proc/sys/net/ipv4/neigh/default/gc_thresh1'):
+            _sysctl('net.ipv4.neigh.default.gc_thresh1', '4096')
+            _sysctl('net.ipv4.neigh.default.gc_thresh2', '8192')
+            _sysctl('net.ipv4.neigh.default.gc_thresh3', '16384')
         _sysctl('net.ipv4.fib_multipath_hash_policy', '1')
         _sysctl('net.ipv4.conf.all.rp_filter', '0')
         _sysctl('net.ipv6.neigh.default.gc_thresh1', '4096', check=False)

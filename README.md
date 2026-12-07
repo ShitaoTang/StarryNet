@@ -283,3 +283,7 @@ starrynet> path
 - The project still contains some legacy files and names from older interfaces.
 - The CLI is node-name based; older numeric examples are obsolete.
 - Worker connectivity and host namespace permissions are not auto-validated yet.
+
+## K3s example
+
+[Run two K3s satellites on one Worker](examples/k3s/README.md).

@@ -57,6 +57,8 @@ def _gsl_least_delay(topo_t_shell, gs_cbf, antenna_num, antenna_elevation, shell
 
 def to_cbf(lat_long):# the xyz coordinate system.
     lat_long = np.array(lat_long)
+    if lat_long.size == 0:
+        return np.empty((0, 3))
     radius = 6371
     if lat_long.shape[-1] > 2:
         radius += lat_long[..., 2]
