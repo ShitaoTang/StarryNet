@@ -82,13 +82,15 @@ def validate_server(server):
 
 def start_agent(satellite, *, cgroup, server, node_name, node_ip,
                 binary="/usr/local/bin/k3s", token_file="/etc/rancher/k3s/join-token",
-                data_dir="/var/lib/rancher/k3s", pod_cidr=None, cni_bin_dir=None, **process_options):
+                data_dir="/var/lib/rancher/k3s", pod_cidr=None, cni_bin_dir=None, snapshotter="native", **process_options):
     """Start a K3s Agent in a satellite and return its process handle.
 
     Requires a reachable Server, a delegated cgroup, and a prepared satellite
     root. With pod_cidr, disable Flannel and prepare CNI plugins and Pod routes.
     """
     validate_server(server)
+    if snapshotter not in ("native", "overlayfs"):
+        raise ValueError("unsupported containerd snapshotter")
     labels = node_name.split(".")
     if len(node_name) > 253 or any(
         not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
@@ -107,7 +109,7 @@ def start_agent(satellite, *, cgroup, server, node_name, node_ip,
         binary, "agent", "--config", "/dev/null",
         "--server", server, "--token-file", token_file,
         "--node-name", node_name, "--node-ip", node_ip,
-        "--data-dir", data_dir, "--snapshotter", "native",
+        "--data-dir", data_dir, "--snapshotter", snapshotter,
         "--disable-default-registry-endpoint",
         "--kubelet-arg", "cgroup-driver=cgroupfs",
         "--kubelet-arg", "fail-swap-on=false",

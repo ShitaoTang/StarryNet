@@ -262,6 +262,9 @@ class OrchestratorContext:
     """Context object to maintain state for orchestrator"""
     
     def __init__(self, workdir):
+        self.vxlan_base = int(os.environ.get('STARRYNET_VXLAN_BASE', '0'))
+        if not 0 <= self.vxlan_base <= 0xFF0000:
+            raise ValueError("VXLAN base must leave room for 65536 link IDs")
         self.workdir = workdir
 
         self._main_net_sock_fd = pynetlink.init_socket()
@@ -369,8 +372,16 @@ class OrchestratorContext:
 
         try:
             pynetlink.add_link_veth(node1.pid, src_ifidx, name2, node2.pid, dst_ifidx, name1, self._main_net_sock_fd)
-        except Exception as e:
-            raise RuntimeError(f"add_veth {name1}<->{name2} ifidx {src_ifidx}/{dst_ifidx}: {e}")
+        except RuntimeError as error:
+            # A VXLAN or CNI device may already own a planned interface index.
+            # EEXIST 17 File exists
+            if not str(error).endswith("(17)"):
+                raise RuntimeError(f"add_veth {name1}<->{name2}: {error}") from error
+            pynetlink.add_link_veth(node1.pid, 0, name2, node2.pid, 0, name1, self._main_net_sock_fd)
+            _switch_netns(node1.pid)
+            src_ifidx = socket.if_nametoindex(name2)
+            _switch_netns(node2.pid)
+            dst_ifidx = socket.if_nametoindex(name1)
         node1.register_if(name2, src_ifidx)
         node2.register_if(name1, dst_ifidx)
         node1.init_if(name2, src_addr4, src_addr6, delay, bw, loss)
@@ -388,7 +399,7 @@ class OrchestratorContext:
         # VXLAN id (VNI) is recovered from the link IPv4 address 10.<hi>.<lo>.x,
         # so both ends of the same link compute an identical id.
         octets = ipaddress.IPv4Interface(addr4).ip.packed
-        vxlan_id = (octets[1] << 8) | octets[2]
+        vxlan_id = self.vxlan_base + ((octets[1] << 8) | octets[2])
         try:
             pynetlink.add_link_vxlan(
                 node1.pid, name2,

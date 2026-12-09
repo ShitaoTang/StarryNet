@@ -7,13 +7,16 @@ import subprocess
 import time
 
 from .k3s import validate_server
+from .k3s_images import validate_runtime
 from .sn_synchronizer import NodeType
 
 
 def deploy_agents(starrynet, *, server, cluster_cidr, agents, workers, kubeconfig,
-                  kubectl=("kubectl",), ready_timeout=180):
+                  kubectl=("kubectl",), ready_timeout=180, api_server=None):
     """Start configured satellite Agents and wait for matching Ready nodes."""
     validate_server(server)
+    if api_server is not None:
+        validate_server(api_server)
     if not agents or ready_timeout <= 0:
         raise ValueError("provide at least one Agent and a positive Ready timeout")
     if starrynet._active_topology_time is None:
@@ -26,8 +29,9 @@ def deploy_agents(starrynet, *, server, cluster_cidr, agents, workers, kubeconfi
         node = starrynet.nodes.get(name)
         if node is None or node.node_type != NodeType.SAT or node.worker is None:
             raise ValueError(f"not an initialized satellite: {name}")
-        if set(config) - {'pod_cidr', 'node_ip', 'cpu_max', 'memory_max'}:
+        if set(config) - {'pod_cidr', 'node_ip', 'cpu_max', 'memory_max', 'management', 'snapshotter', 'offline_images'}:
             raise ValueError(f"unknown Agent configuration for {name}")
+        validate_runtime(config.get('snapshotter', 'native'), config.get('offline_images', {}))
         ip = str(IPv4Address(config['node_ip']))
         if ip in addresses.values() or name.lower() in addresses:
             raise ValueError(f"duplicate Kubernetes node name or address: {name}")
@@ -48,7 +52,7 @@ def deploy_agents(starrynet, *, server, cluster_cidr, agents, workers, kubeconfi
         staged[index] = {field: str(value) for field, value in config.items()}
 
     def read_nodes(timeout):
-        args = (*kubectl, '--kubeconfig', str(kubeconfig), '--server', server,
+        args = (*kubectl, '--kubeconfig', str(kubeconfig), '--server', api_server or server,
                 '--request-timeout=5s', 'get', 'nodes', '-o', 'json')
         result = subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout)
         return json.loads(result.stdout)['items']

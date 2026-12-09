@@ -111,10 +111,10 @@ def configure_pod_routes(satellite, *, cluster_cidr, pod_cidr, routes):
             raise ValueError(f"invalid next hop on satellite link {peer!r}")
         paths[network] = ("via", str(gateway), "dev", peer)
 
-    def ip(*args):
+    def ip(*args, input_text=None):
         return subprocess.run(
             ("nsenter", "-t", str(satellite.pid), "-n", "--", "ip", *args),
-            check=True, capture_output=True, text=True, timeout=10,
+            check=True, capture_output=True, text=True, input=input_text, timeout=10,
         ).stdout
 
     table, priority, protocol = map(str, (ROUTE_TABLE, RULE_PRIORITY, ROUTE_PROTOCOL))
@@ -167,7 +167,14 @@ def configure_pod_routes(satellite, *, cluster_cidr, pod_cidr, routes):
     if not own:
         ip("-4", "rule", "add", "priority", priority, "to", str(pool), "lookup", table)
 
+    commands = []
     for subnet in sorted(previous - set(desired) - {pool}):
-        ip(*route, "del", str(subnet), *selectors)
+        commands.append(("route", "del", str(subnet), *selectors))
     for subnet, args in sorted(desired.items()):
-        ip(*route, "replace", str(subnet), *args, *selectors)
+        commands.append(("route", "replace", str(subnet), *args, *selectors))
+    # ip -batch parses lines itself. Only pass single, unquoted route tokens.
+    if any(not token or not all(c.isascii() and (c.isalnum() or c in "./_:-")
+                                for c in token) for row in commands for token in row):
+        raise ValueError("invalid token in Pod route batch")
+    if commands:
+        ip("-4", "-batch", "-", input_text="".join(" ".join(row) + "\n" for row in commands))

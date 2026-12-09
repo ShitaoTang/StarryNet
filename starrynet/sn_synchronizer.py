@@ -68,7 +68,7 @@ class EventRecord:
 
 class StarryNet():
 
-    def __init__(self, configuration_file_path, GS_lat_long, GS_links = None, extra_nodes_links = None):
+    def __init__(self, configuration_file_path, GS_lat_long, GS_links = None, extra_nodes_links = None, *, placement=None):
         # Initialize constellation information.
         sn_args = sn_load_file(configuration_file_path)
         self.shell_lst = sn_args.shell_lst
@@ -112,7 +112,7 @@ class StarryNet():
         sat_t_shell, gs_t = self.observer.compute_topology(GS_links)
         self.nodes, self.changes_t = self._process_topo(sat_t_shell, gs_t, extra_nodes_links)
 
-        self._assign_worker([shell[0] for shell in sat_t_shell], sn_args.machine_lst)
+        self._assign_worker([shell[0] for shell in sat_t_shell], sn_args.machine_lst, placement)
 
         self.events: List[EventRecord] = []
         self.event_history: Dict[str, EventRecord] = {}
@@ -292,13 +292,20 @@ class StarryNet():
                 nodes[name] = extra_node
         return nodes, changes_t
 
-    def _assign_worker(self, sat_names_shell, machine_lst):
+    def _assign_worker(self, sat_names_shell, machine_lst, placement=None):
         assert len(sat_names_shell) == len(self.shell_lst)
 
         # TODO: better partition
         node_mid_dict = {}
         assigned_shell_lst = []
-        if len(sat_names_shell) * 2 <= len(machine_lst):
+        if placement is not None:
+            if set(placement) != set(self.nodes):
+                raise ValueError("placement must cover every topology node exactly once")
+            if any(type(index) is not int or not 0 <= index < len(machine_lst)
+                   for index in placement.values()):
+                raise ValueError("placement contains an invalid Worker index")
+            node_mid_dict = dict(placement)
+        elif len(sat_names_shell) * 2 <= len(machine_lst):
             # need intra-shell partition
             sat_total = sum(len(sat_names) for sat_names in sat_names_shell)
             sat_per_machine = sat_total // len(machine_lst)

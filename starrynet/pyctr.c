@@ -9,6 +9,7 @@
 #include <syscall.h>
 #include <fcntl.h>
 #include <sys/mount.h>
+#include <linux/mount.h>
 #include <sys/wait.h>
 #include <sys/eventfd.h>
 
@@ -322,7 +323,49 @@ static PyObject *container_exec(PyObject *self, PyObject *args) {
     return NULL;
 }
 
+// Attach a private clone of a Worker directory in another mount namespace.
+// Only the child changes namespaces, so the multithreaded Worker stays put.
+static PyObject *bind_directory(PyObject *self, PyObject *args) {
+    int namespace_fd, target_fd;
+    const char *source;
+    if (!PyArg_ParseTuple(args, "sii", &source, &namespace_fd, &target_fd))
+        return NULL;
+#if defined(SYS_open_tree) && defined(SYS_move_mount)
+    int tree = syscall(SYS_open_tree, AT_FDCWD, source, OPEN_TREE_CLONE | O_CLOEXEC);
+    if (tree < 0)
+        return PyErr_SetFromErrno(PyExc_OSError);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (setns(namespace_fd, CLONE_NEWNS) < 0 ||
+            syscall(SYS_move_mount, tree, "", target_fd, "",
+                    MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH) < 0)
+            _exit(errno);
+        _exit(0);
+    }
+    int saved = errno;
+    close(tree);
+    if (pid < 0) {
+        errno = saved;
+        return PyErr_SetFromErrno(PyExc_OSError);
+    }
+    int status;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return PyErr_SetFromErrno(PyExc_OSError);
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        errno = WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
+        return PyErr_SetFromErrno(PyExc_OSError);
+    }
+    Py_RETURN_NONE;
+#else
+    errno = ENOSYS;
+    return PyErr_SetFromErrno(PyExc_OSError);
+#endif
+}
+
 static PyMethodDef methods[] = {
+    {"bind_directory", bind_directory, METH_VARARGS, "attach a directory in another mount namespace"},
     {"container_run",  container_run, METH_VARARGS, "run a simplified container"},
     {"container_exec", container_exec, METH_VARARGS, "exec command in container"},
     {NULL, NULL, 0, NULL}        /* Sentinel */
