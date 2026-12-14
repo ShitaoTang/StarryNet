@@ -10,8 +10,8 @@ import random
 DEFAULT_ORBIT_START_UTC = datetime(2022, 1, 1, 1, tzinfo=timezone.utc)
 
 def sn_load_file(path):
-    f = open(path, 'r', encoding='utf8')
-    table = json.load(f)
+    with open(path, 'r', encoding='utf8') as f:
+        table = json.load(f)
     parser = argparse.ArgumentParser(description='manual to this script')
     parser.add_argument('--cons_name', type=str, default=table['Name'])
     parser.add_argument('--link_style', type=str, default=table['Satellite link'])

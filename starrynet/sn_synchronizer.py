@@ -950,7 +950,8 @@ class StarryNet():
                 lambda result: [{'task_id': result['task_id'], 'output_file': result.get('output_file')}],
             )
 
-    def start_emulation(self):
+    def start_emulation(self, *, on_tick=None):
+        """Call on_tick(t) after each topology update and its scheduled events."""
         start_time = time.monotonic()
         # Include scheduled event times even when they lie between topology ticks.
         times = sorted(set(range(0, self.duration, self.step)) |
@@ -964,6 +965,8 @@ class StarryNet():
                 self._apply_network_update(self.changes_t[t // self.step], t)
             updated = time.monotonic()
             self._event(t)
+            if on_tick is not None and t % self.step == 0:
+                on_tick(t)
             elapsed = time.monotonic() - begin
             record = {'time': t, 'lateness_s': lateness,
                       'network_update_s': updated - begin, 'elapsed_s': elapsed,

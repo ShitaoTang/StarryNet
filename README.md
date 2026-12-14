@@ -284,6 +284,33 @@ starrynet> path
 - The CLI is node-name based; older numeric examples are obsolete.
 - Worker connectivity and host namespace permissions are not auto-validated yet.
 
-## K3s example
+## K3s Workers
 
-[Run two K3s satellites on one Worker](examples/k3s/README.md).
+For OrbitWeaver, start with `deploy/starrynet/README.md` in the K3s `orbitweaver` branch. Each Worker runs one `sn-worker` daemon and can host many satellite Agents. Use an existing management bridge on the K3s server's IPv4 subnet.
+
+Prepare the following files under the Worker's `assets_dir` (default `/srv/starrynet/assets`).
+
+| File | Contents |
+| --- | --- |
+| `k3s` | The same executable as the server |
+| `join-token` | A private copy of the server's `/var/lib/rancher/k3s/server/agent-token` with mode `0600` |
+| `cni/` | Executable `bridge`, `host-local` and `loopback` plugins |
+| `images/*.tar` | The sandbox and workload images. The sample uses `rancher/mirrored-pause:3.10.2` and `rancher/mirrored-library-busybox:1.37.0` |
+
+On each idle Linux Worker with systemd and cgroup v2, install StarryNet and start the daemon in a delegated cgroup. Set the machine ID to its zero-based position in `Machines` and use the credentials from that entry.
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install .
+sudo systemd-run --unit=sn-worker --collect -p Delegate=yes sh -ec '
+  cd /sys/fs/cgroup/system.slice/sn-worker.service
+  mkdir daemon
+  echo $$ > daemon/cgroup.procs
+  echo "+cpu +cpuset +io +memory +pids" > cgroup.subtree_control
+  cd /
+  exec "$@"
+' sh "$PWD/.venv/bin/sn-worker" --workdir /var/lib/starrynet/worker \
+  --machine-id 0 --username sn-worker --password '<worker-password>'
+```
+
+For a standalone local test, see the [K3s example](examples/k3s/README.md).
