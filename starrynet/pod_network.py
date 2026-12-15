@@ -155,7 +155,9 @@ def configure_pod_routes(satellite, *, cluster_cidr, pod_cidr, routes):
                    for device in addresses for addr in device.get("addr_info", [])):
                 raise RuntimeError("Pod bridge already has a different IPv4 address")
         else:
-            ip("link", "add", BRIDGE, "type", "bridge")
+            # Keep the gateway MAC stable when the Pod with the lowest veth MAC leaves.
+            mac = "02:00:" + IPv4Address(gateway).packed.hex(":")
+            ip("link", "add", BRIDGE, "address", mac, "type", "bridge")
         ip("link", "set", BRIDGE, "up")
         ip("-4", "address", "replace", f"{gateway}/{local.prefixlen}", "dev", BRIDGE)
         desired[local] = ("dev", BRIDGE, "scope", "link", "src", gateway)

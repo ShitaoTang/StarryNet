@@ -4,7 +4,9 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 
 
@@ -20,10 +22,7 @@ def validate_runtime(snapshotter, images):
             raise ValueError('expected an archive basename and a tagged image pinned by SHA-256')
 
 
-def mount_store(node, store, target, cleanup):
-    # The satellite root is itself an overlay. Give its inner overlayfs a
-    # dedicated upper/work filesystem on the Worker, visible only in this node.
-    store.mkdir(mode=0o700, parents=True, exist_ok=True)
+def _bind(node, store, target):
     with node.run_in_root(('mkdir', '-p', target)) as process:
         if process.wait():
             raise RuntimeError(f'cannot create {target}')
@@ -35,11 +34,59 @@ def mount_store(node, store, target, cleanup):
         stack.callback(os.close, destination)
         pyctr.bind_directory(str(store), ns, destination)
 
+
+# Only the content and committed layer files are shared. containerd must
+# allocate its own metadata, active snapshot upperdirs and workdirs.
+_ATTACH_LAYERS = r"""
+cd "$1"
+mount -o remount,bind,ro .seed
+# Keep ingest and blobs on the same mount for containerd atomic renames.
+content=io.containerd.content.v1.content
+mkdir -p "$content" .upper .work
+mount -t overlay overlay -o "lowerdir=$1/.seed/$content,upperdir=$1/.upper,workdir=$1/.work" "$content"
+for layer in .seed/io.containerd.snapshotter.v1.overlayfs/snapshots/*/fs; do
+    test -d "$layer" || continue
+    dst=${layer#.seed/}
+    mkdir -p "$dst"
+    mount -o bind,ro "$layer" "$dst"
+done
+"""
+
+
+def _mount(node, directory, target, cleanup):
+    _bind(node, directory, target)
+
     def unmount():
-        with node.run_in_root(('umount', target)) as process:
+        with node.run_in_root(('umount', '-R', target)) as process:
             if process.wait():
                 raise RuntimeError(f'cannot unmount {target}')
     cleanup.callback(unmount)
+
+
+def mount_runtime(node, data, target, cleanup):
+    """Expose only the immutable K3s distribution in this satellite."""
+    _mount(node, data, target, cleanup)
+    with node.run_in_root(('mount', '-o', 'remount,bind,ro', target)) as process:
+        if process.wait():
+            raise RuntimeError(f'cannot protect the K3s runtime for {node.name}')
+
+
+def mount_store(node, store, target, cleanup, seed=None):
+    # The satellite root is itself an overlay. Give the inner snapshotter
+    # a real filesystem for its writable layers.
+    store.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if seed:
+        # Don't clone the daemon identity or a writable snapshot.
+        for db in ('io.containerd.metadata.v1.bolt/meta.db',
+                   'io.containerd.snapshotter.v1.overlayfs/metadata.db'):
+            (store / db).parent.mkdir(mode=0o700)
+            shutil.copy2(seed / db, store / db)
+    _mount(node, store, target, cleanup)
+    if seed:
+        _bind(node, seed, target + '/.seed')
+        with node.run_in_root(('sh', '-ec', _ATTACH_LAYERS, 'sh', target)) as process:
+            if process.wait():
+                raise RuntimeError(f'cannot attach shared layers for {node.name}')
 
 
 def prepare_images(node, group, process, data_dir, snapshotter, images):
@@ -75,6 +122,10 @@ def prepare_images(node, group, process, data_dir, snapshotter, images):
     else:
         raise TimeoutError('timed out waiting for the Agent containerd socket')
 
+    _import_images(ctr, snapshotter, images, Path(data_dir) / 'offline')
+
+
+def _import_images(ctr, snapshotter, images, directory):
     for archive, image in images.items():
         tag, digest = image.split('@')
         def unpacked():
@@ -84,7 +135,66 @@ def prepare_images(node, group, process, data_dir, snapshotter, images):
                        and row[-1] == 'true' for row in map(str.split, output.splitlines()))
         if not unpacked():
             subprocess.run((*ctr, 'images', 'import', '--local', '--snapshotter', snapshotter,
-                            '--base-name', tag.rsplit(':', 1)[0], f'{data_dir}/offline/{archive}'),
+                            '--base-name', tag.rsplit(':', 1)[0], str(directory / archive)),
                            check=True, timeout=300)
         if not unpacked():
             raise RuntimeError(f'{image} is not fully unpacked in {snapshotter}')
+
+
+def common_images(manifests):
+    """Share only images requested with the same digest by every participating Agent."""
+    sets = [set(images.items()) for images in manifests]
+    return dict(sorted(set.intersection(*sets))) if len(sets) > 1 else {}
+
+
+def extract_runtime(assets, runtime):
+    """Extract once per batch. The resulting data tree is relocatable and read-only on Agents."""
+    # A matching host installation otherwise makes K3s skip local extraction.
+    extract = '''
+    host=/var/lib/rancher/k3s/data
+    if test -d "$host"; then mount -t tmpfs tmpfs "$host"; fi
+    exec "$1" kubectl --kubeconfig=/dev/null version --client
+    '''
+    subprocess.run(('unshare', '--mount', '--propagation', 'private', 'sh', '-ec', extract,
+                    'sh', assets / 'k3s'), env=dict(os.environ, K3S_DATA_DIR=runtime),
+                   check=True, stdout=subprocess.DEVNULL, timeout=90)
+    data = runtime / 'data'
+    # K3s creates absolute links on the Worker. Keep them valid at the Agent mount point.
+    for link in [data / 'current', *(data / 'cni').iterdir()]:
+        if link.is_symlink() and link.readlink().is_absolute():
+            relative = os.path.relpath(link.readlink(), link.parent)
+            link.unlink()
+            link.symlink_to(relative)
+    return data
+
+
+def build_seed(assets, seed, images, data):
+    """Import once with the exact K3s runtime. Only copy metadata after a clean stop."""
+    with TemporaryDirectory(prefix='sn-img-') as tmp:
+        base = Path(tmp)
+        binaries = data / 'current/bin'
+        config = base / 'config.toml'
+        config.write_text('version = 3\ndisabled_plugins = ["io.containerd.grpc.v1.cri", '
+                          '"io.containerd.cri.v1.images", "io.containerd.cri.v1.runtime", '
+                          '"io.containerd.nri.v1.nri"]\n')
+        socket = str(base / 'containerd.sock')
+        cmd = ('unshare', '--mount', '--net', binaries / 'containerd', '--config', config,
+               '--root', seed, '--state', base / 'state', '--address', socket, '--log-level', 'error')
+        ctr = (binaries / 'ctr', '--address', socket, '--namespace', 'k8s.io')
+        with subprocess.Popen(cmd) as daemon:
+            try:
+                deadline = time.monotonic() + 30
+                while not Path(socket).is_socket():
+                    if daemon.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError('Worker image preparation runtime did not start')
+                    time.sleep(0.1)
+                _import_images(ctr, 'overlayfs', images, assets / 'offline')
+            finally:
+                daemon.terminate()
+                try:
+                    daemon.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+                    raise
+        if daemon.returncode:
+            raise RuntimeError('Worker image preparation runtime did not stop cleanly')

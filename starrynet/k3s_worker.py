@@ -1,17 +1,21 @@
 """Worker-side lifecycle for Agents in existing satellites."""
 
+from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-import json
 from ipaddress import IPv4Address, IPv4Interface
+import json
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
 import subprocess
+from tempfile import TemporaryDirectory
 import threading
 import time
 
 from .k3s import start_agent, validate_server
-from .k3s_images import mount_store, prepare_images, validate_runtime
+from .k3s_images import (build_seed, common_images, extract_runtime, mount_runtime,
+                         mount_store, prepare_images, validate_runtime)
 
 DATA_DIR = "/var/lib/starrynet/k3s"
 CONTROLLERS = "cpu cpuset io memory pids"
@@ -40,17 +44,66 @@ def attach_management(node, node_ip, server, management, cleanup):
     subprocess.run((*agent_ip, 'link', 'set', 'sn-mgmt', 'mtu', mtu, 'up'), check=True)
 
 
+ImageSeed = namedtuple('ImageSeed', 'root images')
+
+
 class SatelliteAgents:
     def __init__(self, workdir):
-        self.workdir = Path(workdir)
+        self.workdir = Path(workdir).resolve()
         self.agents = {}
         self.lock = threading.Lock()
+        self.seeds = ExitStack()
 
-    def start(self, node, *, server, assets_dir, cgroup_parent, node_ip, pod_cidr,
-              cpu_max=None, memory_max=None, management=None,
-              snapshotter="native", offline_images=None):
+    def start_batch(self, nodes, satellites, *, server, assets_dir, cgroup_parent):
+        """Run independent starts in parallel, while serializing requests and stop."""
+        with self.lock:
+            validate_server(server)
+            participants = {}
+            for name, spec in satellites.items():
+                snapshotter = spec.get('snapshotter', 'native')
+                images = spec.get('offline_images', {})
+                validate_runtime(snapshotter, images)
+                if snapshotter == 'overlayfs' and images and name not in self.agents:
+                    participants[name] = images
+            assets = Path(assets_dir).resolve(strict=True)
+            runtime = None
+            if len(satellites.keys() - self.agents.keys()) > 1:
+                temp = TemporaryDirectory(dir=self.workdir, prefix='runtime-')
+                runtime = extract_runtime(assets, Path(self.seeds.enter_context(temp)))
+            shared = common_images(participants.values())
+            seed = None
+            if shared:
+                temp = TemporaryDirectory(dir=self.workdir, prefix='images-')
+                seed = ImageSeed(Path(self.seeds.enter_context(temp)), shared)
+                build_seed(assets, seed.root, shared, runtime)
+            # A batch has one entry per satellite. Only different satellites
+            # can run concurrently; the batch lock also excludes teardown.
+            report = {'started': {}, 'errors': []}
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                jobs = {}
+                for name, spec in satellites.items():
+                    jobs[name] = pool.submit(
+                        self._start, nodes[name], server=server, assets_dir=assets_dir,
+                        cgroup_parent=cgroup_parent, runtime=runtime,
+                        seed=seed if name in participants else None, **spec,
+                    )
+                for name, job in jobs.items():
+                    try:
+                        report['started'][name] = job.result()
+                    except Exception as error:
+                        report['errors'].append({'satellite': name, 'error': str(error)})
+            return report
+
+    def start(self, node, **options):
+        """Start a single Agent outside a batch."""
+        validate_runtime(options.get('snapshotter', 'native'), options.get('offline_images') or {})
+        with self.lock:
+            return self._start(node, **options)
+
+    def _start(self, node, *, server, assets_dir, cgroup_parent, node_ip, pod_cidr,
+               cpu_max=None, memory_max=None, management=None,
+               snapshotter="native", offline_images=None, seed=None, runtime=None):
         offline_images = {} if offline_images is None else offline_images
-        validate_runtime(snapshotter, offline_images)
         validate_server(server)
         assets = Path(assets_dir).resolve(strict=True)
         parent = Path(cgroup_parent).resolve(strict=True)
@@ -76,7 +129,8 @@ class SatelliteAgents:
             if image.is_file():
                 files[f"images/{image.name}"] = "0644"
         for archive in offline_images:
-            files[f"offline/{archive}"] = "0644"
+            if not seed or archive not in seed.images:
+                files[f"offline/{archive}"] = "0644"
         token = assets / "join-token"
         if not token.is_file() or token.stat().st_mode & 0o077:
             raise ValueError("join-token must be a private Worker file")
@@ -86,65 +140,71 @@ class SatelliteAgents:
 
         name = node.name
         spec = (node.pid, server, str(assets), str(parent), node_ip, pod_cidr, cpu_max, memory_max, management, snapshotter, offline_images)
-        with self.lock:
-            if name in self.agents:
-                group, process, log, previous, _ = self.agents[name]
-                if spec != previous or process is None or process.poll() is not None:
-                    raise RuntimeError(f"{name}: stop and reconcile existing Agent; see {log}")
-                if offline_images:
-                    prepare_images(node, group, process, DATA_DIR, snapshotter, offline_images)
-                return str(log)
-            log_dir = self.workdir / 'k3s-logs'
-            log_dir.mkdir(mode=0o700, exist_ok=True)
-            log = log_dir / f'{name}.log'
-            group = parent / f"starrynet-{name.lower()}"
-            group.mkdir()
-            cleanup = ExitStack()
-            self.agents[name] = (group, None, log, spec, cleanup)
-            if management is not None:
-                attach_management(node, node_ip, server, management, cleanup)
-            if cpu_max is not None:
-                (group / "cpu.max").write_text(f"{cpu_max} 100000\n")
-            if memory_max is not None:
-                (group / "memory.max").write_text(f"{memory_max}\n")
-
-            for relative, mode in files.items():
-                if relative.startswith('offline/'):
-                    target = f'{DATA_DIR}/{relative}'
-                elif relative.startswith('images/'):
-                    target = f"{DATA_DIR}/agent/{relative}"
-                else:
-                    target = f"{DATA_DIR}/assets/{relative}"
-                stage = (
-                    "umask 022; mkdir -p \"${1%/*}\"; tmp=$(mktemp \"${1%/*}/.asset.XXXXXX\"); "
-                    "trap 'rm -f -- \"$tmp\"' EXIT; cat > \"$tmp\"; chmod \"$2\" \"$tmp\"; mv -f -- \"$tmp\" \"$1\""
-                )
-                with (assets / relative).open('rb') as source, node.run_in_root(
-                    ('sh', '-ec', stage, 'sh', target, mode), stdin=source, stderr=subprocess.PIPE,
-                ) as copy:
-                    try:
-                        _, error = copy.communicate(timeout=120)
-                    except subprocess.TimeoutExpired:
-                        copy.kill()
-                        copy.communicate()
-                        raise
-                    if copy.returncode:
-                        raise RuntimeError(error.decode(errors='replace').strip()[-512:])
-
-            if snapshotter == 'overlayfs':
-                mount_store(node, self.workdir / 'containerd-stores' / name,
-                            f'{DATA_DIR}/agent/containerd', cleanup)
-            with log.open('ab') as output:
-                process = start_agent(
-                    node, cgroup=group, server=server, node_name=name.lower(), node_ip=node_ip,
-                    pod_cidr=pod_cidr, binary=f"{DATA_DIR}/assets/k3s", data_dir=DATA_DIR,
-                    token_file=f"{DATA_DIR}/assets/join-token", cni_bin_dir=f"{DATA_DIR}/assets/cni",
-                    snapshotter=snapshotter, stdout=output, stderr=subprocess.STDOUT,
-                )
-            self.agents[name] = (group, process, log, spec, cleanup)
+        if name in self.agents:
+            group, process, log, previous, _ = self.agents[name]
+            if spec != previous or process is None or process.poll() is not None:
+                raise RuntimeError(f"{name}: stop and reconcile existing Agent; see {log}")
             if offline_images:
                 prepare_images(node, group, process, DATA_DIR, snapshotter, offline_images)
             return str(log)
+        log_dir = self.workdir / 'k3s-logs'
+        log_dir.mkdir(mode=0o700, exist_ok=True)
+        log = log_dir / f'{name}.log'
+        group = parent / f"starrynet-{name.lower()}"
+        group.mkdir()
+        cleanup = ExitStack()
+        self.agents[name] = (group, None, log, spec, cleanup)
+        if management is not None:
+            attach_management(node, node_ip, server, management, cleanup)
+        if cpu_max is not None:
+            (group / "cpu.max").write_text(f"{cpu_max} 100000\n")
+        if memory_max is not None:
+            (group / "memory.max").write_text(f"{memory_max}\n")
+
+        for relative, mode in files.items():
+            if relative.startswith('offline/'):
+                target = f'{DATA_DIR}/{relative}'
+            elif relative.startswith('images/'):
+                target = f"{DATA_DIR}/agent/{relative}"
+            else:
+                target = f"{DATA_DIR}/assets/{relative}"
+            stage = (
+                "umask 022; mkdir -p \"${1%/*}\"; tmp=$(mktemp \"${1%/*}/.asset.XXXXXX\"); "
+                "trap 'rm -f -- \"$tmp\"' EXIT; cat > \"$tmp\"; chmod \"$2\" \"$tmp\"; mv -f -- \"$tmp\" \"$1\""
+            )
+            with (assets / relative).open('rb') as source, node.run_in_root(
+                ('sh', '-ec', stage, 'sh', target, mode), stdin=source, stderr=subprocess.PIPE,
+            ) as copy:
+                try:
+                    _, error = copy.communicate(timeout=120)
+                except subprocess.TimeoutExpired:
+                    copy.kill()
+                    copy.communicate()
+                    raise
+                if copy.returncode:
+                    raise RuntimeError(error.decode(errors='replace').strip()[-512:])
+
+        if runtime:
+            mount_runtime(node, runtime, f'{DATA_DIR}/data', cleanup)
+        if snapshotter == 'overlayfs':
+            stores = self.workdir / 'containerd-stores'
+            store = stores / name
+            if seed:
+                stores.mkdir(mode=0o700, exist_ok=True)
+                store = Path(cleanup.enter_context(TemporaryDirectory(dir=stores, prefix=name + '-')))
+            mount_store(node, store, f'{DATA_DIR}/agent/containerd', cleanup,
+                        seed=seed.root if seed else None)
+        with log.open('ab') as output:
+            process = start_agent(
+                node, cgroup=group, server=server, node_name=name.lower(), node_ip=node_ip,
+                pod_cidr=pod_cidr, binary=f"{DATA_DIR}/assets/k3s", data_dir=DATA_DIR,
+                token_file=f"{DATA_DIR}/assets/join-token", cni_bin_dir=f"{DATA_DIR}/assets/cni",
+                snapshotter=snapshotter, stdout=output, stderr=subprocess.STDOUT,
+            )
+        self.agents[name] = (group, process, log, spec, cleanup)
+        if offline_images:
+            prepare_images(node, group, process, DATA_DIR, snapshotter, offline_images)
+        return str(log)
 
     def stop(self):
         """Stop only the cgroups created by this Worker instance."""
@@ -165,3 +225,4 @@ class SatelliteAgents:
                 cleanup.close()
                 group.rmdir()
                 del self.agents[name]
+            self.seeds.close()

@@ -8,6 +8,7 @@ import fcntl
 import struct
 from typing import Dict, List
 from enum import Enum
+from functools import partial
 from pathlib import Path
 # from line_profiler import LineProfiler
 
@@ -35,11 +36,16 @@ def _switch_netns(node_pid: int):
     finally:
         os.close(pid_fd)
 
-def _sysctl(param: str, value: str, check: bool = True):
+def _sysctl(param: str, value: str, check: bool = True, *, restore=None):
+    path = Path('/proc/sys') / param.replace('.', '/')
     try:
-        fd = os.open(f'/proc/sys/{param.replace(".", "/")}', os.O_WRONLY)
-        os.write(fd, value.encode())
-        os.close(fd)
+        if restore is not None:
+            previous = path.read_text().strip()
+            if previous == value:
+                return
+        path.write_text(value)
+        if restore is not None:
+            restore[path] = (previous, value)
     except (FileNotFoundError, PermissionError):
         if check:
             raise
@@ -270,6 +276,7 @@ class OrchestratorContext:
         self._main_net_sock_fd = pynetlink.init_socket()
 
         self.nodes: Dict[str, Node] = {}
+        self.host_sysctls = {}
         self.damage_lst: List[Node] = []
 
     def __del__(self):
@@ -290,6 +297,7 @@ class OrchestratorContext:
             except OSError:
                 pass
         host_ns = os.readlink('/proc/1/ns/net')
+        failures = []
         for node in self.nodes.values():
             try:
                 ns = os.readlink(f'/proc/{node.pid}/ns/net')
@@ -297,10 +305,30 @@ class OrchestratorContext:
                 ns = None
             if ns == host_ns:
                 raise RuntimeError(f'Refusing to clean node {node.name} in host netns')
+            # A lingering network namespace can keep the host VXLAN ID busy
+            # after its processes exit. Release links to remote peers explicitly.
+            remote = [peer for peer in node.peer2link if peer != 'lo' and peer not in self.nodes]
+            if ns and remote:
+                try:
+                    for peer in remote:
+                        try:
+                            node.del_if(peer)
+                        except (OSError, RuntimeError) as error:
+                            failures.append(f'{node.name} -> {peer}: {error}')
+                finally:
+                    _switch_netns(1)
             node.close(ns_pids.get(ns, []))
         
         self.nodes.clear()
         self.damage_lst.clear()
+
+        # Leave settings changed by another administrator during the run alone.
+        for path, (previous, installed) in reversed(self.host_sysctls.items()):
+            if path.read_text().strip() == installed:
+                path.write_text(previous)
+        self.host_sysctls.clear()
+        if failures:
+            raise RuntimeError(f'Failed to release VXLAN links: {failures}')
 
     def inspect_network(self):
         result = {}
@@ -328,24 +356,22 @@ class OrchestratorContext:
             node_configs: Dict mapping node names to their global unique IDs
                          e.g., {'node1': 1, 'node2': 5, 'node3': 10}
         """
-        # The daemon's netns is sticky (setns in _switch_netns), so after a
-        # previous run it may still sit in a container netns, which lacks these
-        # sysctls. Switch back to the host netns (PID 1's) first.
-        _switch_netns(1)
+        # clean() returns to the host network namespace before changing its settings.
+        self.clean()
+        host_sysctl = partial(_sysctl, restore=self.host_sysctls)
         # Linux exposes these global thresholds only in the initial network namespace.
         if os.path.exists('/proc/sys/net/ipv4/neigh/default/gc_thresh1'):
-            _sysctl('net.ipv4.neigh.default.gc_thresh1', '4096')
-            _sysctl('net.ipv4.neigh.default.gc_thresh2', '8192')
-            _sysctl('net.ipv4.neigh.default.gc_thresh3', '16384')
-        _sysctl('net.ipv4.fib_multipath_hash_policy', '1')
-        _sysctl('net.ipv4.conf.all.rp_filter', '0')
-        _sysctl('net.ipv6.neigh.default.gc_thresh1', '4096', check=False)
-        _sysctl('net.ipv6.neigh.default.gc_thresh2', '8192', check=False)
-        _sysctl('net.ipv6.neigh.default.gc_thresh3', '16384', check=False)
-        _sysctl('net.ipv6.fib_multipath_hash_policy', '1', check=False)
-        _sysctl('net.mpls.platform_labels', '10000', check=False)
+            host_sysctl('net.ipv4.neigh.default.gc_thresh1', '4096')
+            host_sysctl('net.ipv4.neigh.default.gc_thresh2', '8192')
+            host_sysctl('net.ipv4.neigh.default.gc_thresh3', '16384')
+        host_sysctl('net.ipv4.fib_multipath_hash_policy', '1')
+        host_sysctl('net.ipv4.conf.all.rp_filter', '0')
+        host_sysctl('net.ipv6.neigh.default.gc_thresh1', '4096', check=False)
+        host_sysctl('net.ipv6.neigh.default.gc_thresh2', '8192', check=False)
+        host_sysctl('net.ipv6.neigh.default.gc_thresh3', '16384', check=False)
+        host_sysctl('net.ipv6.fib_multipath_hash_policy', '1', check=False)
+        host_sysctl('net.mpls.platform_labels', '10000', check=False)
 
-        self.clean()
         os.makedirs(NETNS_DIR, exist_ok=True)
         
         for node_name, node_id in node_configs.items():

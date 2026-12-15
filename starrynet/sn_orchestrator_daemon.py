@@ -792,17 +792,10 @@ class OrchestraterDaemon:
         unknown = set(satellites) - context.nodes.keys()
         if unknown:
             raise ValueError(f'Agent batch contains non-local nodes: {sorted(unknown)}')
-        report = {'started': {}, 'errors': []}
-        for name, spec in satellites.items():
-            try:
-                report['started'][name] = self.k3s_agents.start(
-                    context.nodes[name], server=params['server'],
-                    assets_dir=params['assets_dir'], cgroup_parent=params['cgroup_parent'],
-                    **spec,
-                )
-            except Exception as error:
-                report['errors'].append({'satellite': name, 'error': str(error)})
-        return report
+        return self.k3s_agents.start_batch(
+            context.nodes, satellites, server=params['server'],
+            assets_dir=params['assets_dir'], cgroup_parent=params['cgroup_parent'],
+        )
 
     def _handle_pod_routes(self, params):
         from .pod_network import configure_pod_routes

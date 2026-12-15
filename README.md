@@ -286,7 +286,11 @@ starrynet> path
 
 ## K3s Workers
 
-For OrbitWeaver, start with `deploy/starrynet/README.md` in the K3s `orbitweaver` branch. Each Worker runs one `sn-worker` daemon and can host many satellite Agents. Use an existing management bridge on the K3s server's IPv4 subnet.
+Each Worker runs one `sn-worker` daemon and can host many satellite Agents. For a temporary OrbitWeaver cluster, follow `deploy/starrynet/README.md` in the K3s `orbitweaver` branch. Its `up` command uses the IP addresses in `Machines` to prepare Workers, connect the management network and start K3s.
+
+### Manual setup
+
+For an existing K3s server, connect each Worker's management bridge to the server's IPv4 subnet.
 
 Prepare the following files under the Worker's `assets_dir` (default `/srv/starrynet/assets`).
 
