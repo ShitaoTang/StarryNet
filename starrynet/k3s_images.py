@@ -1,5 +1,6 @@
 """Prepare offline images in the containerd instance belonging to an Agent."""
 
+from collections import Counter
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -76,11 +77,7 @@ def mount_store(node, store, target, cleanup, seed=None):
     # a real filesystem for its writable layers.
     store.mkdir(mode=0o700, parents=True, exist_ok=True)
     if seed:
-        # Don't clone the daemon identity or a writable snapshot.
-        for db in ('io.containerd.metadata.v1.bolt/meta.db',
-                   'io.containerd.snapshotter.v1.overlayfs/metadata.db'):
-            (store / db).parent.mkdir(mode=0o700)
-            shutil.copy2(seed / db, store / db)
+        _copy_metadata(seed, store)
     _mount(node, store, target, cleanup)
     if seed:
         _bind(node, seed, target + '/.seed')
@@ -89,7 +86,7 @@ def mount_store(node, store, target, cleanup, seed=None):
                 raise RuntimeError(f'cannot attach shared layers for {node.name}')
 
 
-def prepare_images(node, group, process, data_dir, snapshotter, images):
+def prepare_images(node, group, process, data_dir, snapshotter, images, directory):
     socket = '/run/k3s/containerd/containerd.sock'
     network_namespace = os.readlink(f'/proc/{node.pid}/ns/net')
     deadline = time.monotonic() + 180
@@ -107,7 +104,7 @@ def prepare_images(node, group, process, data_dir, snapshotter, images):
                     continue
                 if Path(f'/proc/{pid}/root{socket}').is_socket():
                     break
-            except FileNotFoundError:
+            except (FileNotFoundError, PermissionError):
                 continue
         else:
             time.sleep(0.5)
@@ -122,7 +119,7 @@ def prepare_images(node, group, process, data_dir, snapshotter, images):
     else:
         raise TimeoutError('timed out waiting for the Agent containerd socket')
 
-    _import_images(ctr, snapshotter, images, Path(data_dir) / 'offline')
+    _import_images(ctr, snapshotter, images, directory)
 
 
 def _import_images(ctr, snapshotter, images, directory):
@@ -134,9 +131,12 @@ def _import_images(ctr, snapshotter, images, directory):
             return any(len(row) >= 5 and row[0] == tag and row[2:4] == [digest, 'complete']
                        and row[-1] == 'true' for row in map(str.split, output.splitlines()))
         if not unpacked():
-            subprocess.run((*ctr, 'images', 'import', '--local', '--snapshotter', snapshotter,
-                            '--base-name', tag.rsplit(':', 1)[0], str(directory / archive)),
-                           check=True, timeout=300)
+            # Open only this archive on the Worker. nsenter passes the descriptor
+            # through to ctr without exposing the asset directory in the satellite.
+            with (directory / archive).open('rb') as source:
+                subprocess.run((*ctr, 'images', 'import', '--local', '--snapshotter', snapshotter,
+                                '--base-name', tag.rsplit(':', 1)[0], '-'),
+                               stdin=source, check=True, timeout=300)
         if not unpacked():
             raise RuntimeError(f'{image} is not fully unpacked in {snapshotter}')
 
@@ -145,6 +145,56 @@ def common_images(manifests):
     """Share only images requested with the same digest by every participating Agent."""
     sets = [set(images.items()) for images in manifests]
     return dict(sorted(set.intersection(*sets))) if len(sets) > 1 else {}
+
+
+def image_groups(manifests):
+    """Partition a Worker batch by demand, keeping shared subsets as parent seeds."""
+    pending = [(manifests, None)]
+    while pending:
+        group, parent = pending.pop()
+        if len(group) < 2:
+            continue
+        shared = common_images(group.values())
+        if shared and shared != parent:
+            yield group.keys(), shared, parent
+        # Split on the most widely used remaining archive. Singletons import
+        # their extra images directly, without another temporary containerd.
+        counts = Counter(pair for images in group.values() for pair in images.items()
+                         if pair not in shared.items())
+        if not counts:
+            continue
+        pair, count = counts.most_common(1)[0]
+        if count < 2:
+            continue
+        with_image = {k: v for k, v in group.items() if pair in v.items()}
+        others = {k: v for k, v in group.items() if k not in with_image}
+        pending.extend(((others, shared), (with_image, shared)))
+
+
+def _copy_metadata(seed, store):
+    # Don't clone the daemon identity or a writable snapshot.
+    for db in ('io.containerd.metadata.v1.bolt/meta.db',
+               'io.containerd.snapshotter.v1.overlayfs/metadata.db'):
+        (store / db).parent.mkdir(mode=0o700)
+        shutil.copy2(seed / db, store / db)
+
+
+def extend_seed(parent, seed):
+    """Fork a stopped seed before starting Agents. Only committed data is immutable."""
+    _copy_metadata(parent, seed)
+    for tree in ('io.containerd.content.v1.content/blobs',
+                 'io.containerd.snapshotter.v1.overlayfs/snapshots'):
+        (seed / tree).parent.mkdir(mode=0o700, exist_ok=True)
+        subprocess.run(('cp', '-al', '--', parent / tree, seed / tree), check=True, timeout=120)
+
+
+def runtime_files(assets):
+    """Only these files may be exposed to every Agent in a batch."""
+    files = {'k3s': '0755', 'cni/bridge': '0755', 'cni/host-local': '0755', 'cni/loopback': '0755'}
+    for image in sorted((assets / 'images').glob('*.tar*')):
+        if image.is_file():
+            files[f'images/{image.name}'] = '0644'
+    return files
 
 
 def extract_runtime(assets, runtime):
@@ -165,6 +215,14 @@ def extract_runtime(assets, runtime):
             relative = os.path.relpath(link.readlink(), link.parent)
             link.unlink()
             link.symlink_to(relative)
+
+    # Reuse the existing read-only mount. Never expose the Worker asset
+    # directory itself: it also contains the join token and private images.
+    for name, mode in runtime_files(assets).items():
+        target = data / '.starrynet' / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(assets / name, target)
+        target.chmod(int(mode, 8))
     return data
 
 
