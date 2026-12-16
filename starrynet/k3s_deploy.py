@@ -12,8 +12,18 @@ from .sn_synchronizer import NodeType
 
 
 def deploy_agents(starrynet, *, server, cluster_cidr, agents, workers, kubeconfig,
-                  kubectl=("kubectl",), ready_timeout=180, api_server=None):
-    """Start configured satellite Agents and wait for matching Ready nodes."""
+                  kubectl=("kubectl",), ready_timeout=180, api_server=None,
+                  register_first=(), on_registered=None, batch_size=4):
+    """Wait for each registration wave before handing its Ready UIDs to the caller.
+
+    The caller can stop early Agents between waves. Only the remaining Agents
+    must be Ready together. Without register_first, all must be Ready together.
+    """
+    early = set(register_first)
+    if early - agents.keys() or (early and not callable(on_registered)):
+        raise ValueError("early registration requires known Agents and a callback")
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
     validate_server(server)
     if api_server is not None:
         validate_server(api_server)
@@ -60,25 +70,47 @@ def deploy_agents(starrynet, *, server, cluster_cidr, agents, workers, kubeconfi
     read_nodes(8)
     starrynet.enable_pod_routing(cluster_cidr=cluster_cidr, pod_cidrs=pod_cidrs)
     logs = {}
-    errors = []
-    with ThreadPoolExecutor(max_workers=len(by_worker)) as pool:
-        futures = {
-            index: pool.submit(starrynet.worker_lst[index].start_k3s_agents,
-                               server=server, satellites=batch, **staged[index])
-            for index, batch in by_worker.items()
-        }
-        for index, future in futures.items():
-            try:
-                result = future.result()
-                logs.update(result['started'])
-                errors.extend(result['errors'])
-                if not result['errors'] and set(result['started']) != set(by_worker[index]):
-                    errors.append({'worker': index, 'error': 'incomplete Agent acknowledgement'})
-            except Exception as error:
-                errors.append({'worker': index, 'error': str(error)})
-    if errors:
-        raise RuntimeError(f"Agent startup failed: {errors}\nStarted Agent logs: {logs}")
+    registered = {}
 
+    def launch(batch):
+        errors = []
+        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+            jobs = {}
+            for index, group in batch.items():
+                options = staged[index]
+                if early:
+                    options = dict(options, manifest=by_worker[index])
+                jobs[index] = pool.submit(starrynet.worker_lst[index].start_k3s_agents,
+                                          server=server, satellites=group, **options)
+            for index, job in jobs.items():
+                try:
+                    result = job.result()
+                    logs.update(result['started'])
+                    errors.extend(result['errors'])
+                    if not result['errors'] and result['started'].keys() != batch[index].keys():
+                        errors.append({'worker': index, 'error': 'incomplete Agent acknowledgement'})
+                except Exception as error:
+                    errors.append({'worker': index, 'error': str(error)})
+        if errors:
+            raise RuntimeError(f"Agent startup failed: {errors}\nStarted Agent logs: {logs}")
+        expected = {n.lower() for group in batch.values() for n in group}
+        ready = _wait_ready(read_nodes, addresses, expected, registered, ready_timeout)
+        registered.update(ready)
+        return ready
+
+    pending = {i: [n for n in group if n in early] for i, group in by_worker.items()}
+    for offset in range(0, max(map(len, pending.values())), batch_size):
+        batch = {i: {n: by_worker[i][n] for n in names[offset:offset + batch_size]}
+                 for i, names in pending.items() if offset < len(names)}
+        on_registered(launch(batch))
+    remaining = {i: {n: config for n, config in group.items() if n not in early}
+                 for i, group in by_worker.items() if group.keys() - early}
+    if remaining:
+        launch(remaining)
+    return {'ready': registered, 'logs': logs}
+
+
+def _wait_ready(read_nodes, addresses, expected, registered, ready_timeout):
     deadline = time.monotonic() + ready_timeout
     ready = {}
     while (remaining := deadline - time.monotonic()) > 0:
@@ -88,11 +120,19 @@ def deploy_agents(starrynet, *, server, cluster_cidr, agents, workers, kubeconfi
             pass
         else:
             ready = {}
+            seen = set()
             for node in records:
-                name = node['metadata']['name']
+                meta = node['metadata']
+                name = meta['name']
                 if name not in addresses:
                     continue
-
+                if name in seen or not meta.get('uid') or meta.get('deletionTimestamp'):
+                    raise RuntimeError(f"Invalid Agent identity: {name}")
+                seen.add(name)
+                if name in registered and registered[name] != meta['uid']:
+                    raise RuntimeError(f"Agent replaced between batches: {name}")
+                if name not in expected:
+                    continue
                 status = node['status']
                 if any(
                     entry['type'] == 'InternalIP' and entry['address'] == addresses[name]
@@ -101,10 +141,10 @@ def deploy_agents(starrynet, *, server, cluster_cidr, agents, workers, kubeconfi
                     condition['type'] == 'Ready' and condition['status'] == 'True'
                     for condition in status.get('conditions', [])
                 ):
-                    ready[name] = node['metadata']['uid']
-
-            if ready.keys() == addresses.keys():
-                return {'ready': ready, 'logs': logs}
-
+                    ready[name] = meta['uid']
+            if registered.keys() - seen:
+                raise RuntimeError("previously registered Agent disappeared")
+            if ready.keys() == expected:
+                return ready
         time.sleep(min(1, max(0, deadline - time.monotonic())))
-    raise TimeoutError(f"Nodes not Ready: {sorted(addresses.keys() - ready.keys())}; Agent logs: {logs}")
+    raise TimeoutError(f"Nodes not Ready: {sorted(expected - ready.keys())}")

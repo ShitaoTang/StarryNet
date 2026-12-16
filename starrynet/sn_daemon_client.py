@@ -221,11 +221,11 @@ class SSHDaemonClient:
             raise RuntimeError(f'Network inspection failed: {response.get("message")}')
         return response['result']
 
-    def start_k3s_agents(self, *, server, assets_dir, cgroup_parent, satellites):
+    def start_k3s_agents(self, *, server, assets_dir, cgroup_parent, satellites, manifest=None):
         response = self._send_command_via_ssh({
             'c': 'start_k3s_agents',
             'p': {'server': server, 'assets_dir': assets_dir,
-                  'cgroup_parent': cgroup_parent, 'satellites': satellites},
+                  'cgroup_parent': cgroup_parent, 'satellites': satellites, 'manifest': manifest},
         }, timeout=max(self.timeout, 240 * len(satellites)))
         if response.get('status') != 'success':
             raise RuntimeError(f'Agent launch failed: {response.get("message")}')

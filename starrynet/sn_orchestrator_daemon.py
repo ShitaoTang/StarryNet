@@ -460,6 +460,14 @@ class OrchestraterDaemon:
                 result = self._get_context().inspect_network()
             elif cmd_type == 'start_k3s_agents':
                 result = self._handle_start_k3s(params)
+            elif cmd_type in ('agent_revision', 'agent_intent'):
+                if os.environ.get('STARRYNET_AGENT_WAKE') != '1':
+                    raise RuntimeError('Agent lifecycle is not enabled on this Worker')
+                node = self._get_context().nodes[params['satellite']]
+                if cmd_type == 'agent_revision':
+                    result = self.k3s_agents.intent(node)
+                else:
+                    result = self.k3s_agents.intent(node, params['operation'], params['epoch'], params['serial'])
             elif cmd_type == 'stop_k3s_agents':
                 self.k3s_agents.stop()
                 result = {}
@@ -789,12 +797,13 @@ class OrchestraterDaemon:
     def _handle_start_k3s(self, params):
         context = self._get_context()
         satellites = params['satellites']
-        unknown = set(satellites) - context.nodes.keys()
+        manifest = params.get('manifest')
+        unknown = set(satellites).union(manifest or {}) - context.nodes.keys()
         if unknown:
             raise ValueError(f'Agent batch contains non-local nodes: {sorted(unknown)}')
         return self.k3s_agents.start_batch(
             context.nodes, satellites, server=params['server'],
-            assets_dir=params['assets_dir'], cgroup_parent=params['cgroup_parent'],
+            assets_dir=params['assets_dir'], cgroup_parent=params['cgroup_parent'], manifest=manifest,
         )
 
     def _handle_pod_routes(self, params):
