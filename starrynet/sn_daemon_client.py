@@ -15,6 +15,31 @@ StarryNet Daemon Client
 CHUNK_SIZE = 4096  # 4KB
 
 MSG_MAX_SIZE = 10 * 1024 * 1024  # 10MB
+NODE_BATCH_TIMEOUT = 240  # seconds to create or clean all nodes on a Worker
+
+
+def _route_batches(cluster_cidr, satellites):
+    """Keep each satellite's replacement table intact within the wire limit."""
+    def command(batch):
+        return {'c': 'update_pod_routes', 'p': {'cluster_cidr': cluster_cidr, 'satellites': batch}}
+
+    # json.dumps uses ASCII escapes and separates object members with ', '.
+    batch = {}
+    overhead = len(json.dumps(command(batch)))
+    size = overhead
+    for name, entry in satellites.items():
+        member = len(json.dumps({name: entry})) - 2  # exclude outer braces
+        if overhead + member > MSG_MAX_SIZE:
+            raise ValueError(f'Pod routes for {name} exceed the message limit')
+        if batch and size + 2 + member > MSG_MAX_SIZE:
+            yield command(batch)
+            batch = {}
+            size = overhead
+        size += member + (2 if batch else 0)
+        batch[name] = entry
+    if batch:
+        yield command(batch)
+
 
 class SSHDaemonClient:
     """SSH client for communicating with orchestrater daemon"""
@@ -194,7 +219,7 @@ class SSHDaemonClient:
             't': time.time(),
             'p': {}
         }
-        response = self._send_command_via_ssh(command)
+        response = self._send_command_via_ssh(command, timeout=max(self.timeout, NODE_BATCH_TIMEOUT))
         if response.get('status') != 'success':
             raise Exception(f"Failed to init nodes: {response.get('message')}")
         return response.get('result', [])
@@ -237,13 +262,19 @@ class SSHDaemonClient:
             raise RuntimeError(f'Agent stop failed: {response.get("message")}')
 
     def update_pod_routes(self, cluster_cidr, satellites):
-        response = self._send_command_via_ssh({
-            'c': 'update_pod_routes',
-            'p': {'cluster_cidr': cluster_cidr, 'satellites': satellites},
-        })
-        if response.get('status') != 'success':
-            raise RuntimeError(f'Pod route update failed: {response.get("message")}')
-        return response['result']
+        report = {'applied': [], 'errors': []}
+        for command in _route_batches(cluster_cidr, satellites):
+            response = self._send_command_via_ssh(command)
+            if response.get('status') != 'success':
+                raise RuntimeError(f'Pod route update failed: {response.get("message")}')
+            result = response['result']
+            report['applied'].extend(result['applied'])
+            if result['errors']:
+                report['errors'].extend(result['errors'])
+                break
+            if set(result['applied']) != command['p']['satellites'].keys():
+                raise RuntimeError('Worker did not acknowledge every satellite in the route batch')
+        return report
 
     def update_network(self, link_updates: dict):
         """Update network with link changes sent directly
@@ -429,7 +460,7 @@ class SSHDaemonClient:
             't': time.time(),
             'p': {}
         }
-        return self._send_command_via_ssh(command)
+        return self._send_command_via_ssh(command, timeout=max(self.timeout, NODE_BATCH_TIMEOUT))
 
     def __enter__(self):
         """Context manager entry"""

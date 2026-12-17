@@ -39,19 +39,33 @@ def cni_config(pod_cidr):
     }
 
 
-def plan_pod_routes(links, *, cluster_cidr, pod_cidrs):
-    """Plan minimum-hop Pod routes from a satellite-only link snapshot."""
+def _check_disjoint(subnets):
+    # A nested or duplicate prefix overlaps its predecessor in network order.
+    previous = None
+    for subnet in sorted(subnets):
+        if previous is not None and subnet.network_address <= previous.broadcast_address:
+            raise ValueError("Pod subnets must be disjoint")
+        previous = subnet
+
+
+def validate_pod_cidrs(satellites, *, cluster_cidr, pod_cidrs):
+    """Validate the allocation without computing all satellite routes."""
     pool = IPv4Network(cluster_cidr)
     subnets = {}
     for name, cidr in pod_cidrs.items():
-        if name not in links:
+        if name not in satellites:
             raise ValueError(f"unknown Pod satellite {name!r}")
         subnet = _pod_subnet(cidr)
-        if subnet == pool or not subnet.subnet_of(pool) or any(
-            subnet.overlaps(existing) for existing in subnets.values()
-        ):
+        if subnet == pool or not subnet.subnet_of(pool):
             raise ValueError("Pod subnets must be disjoint and smaller than the cluster CIDR")
         subnets[name] = subnet
+    _check_disjoint(subnets.values())
+    return subnets
+
+
+def plan_pod_routes(links, *, cluster_cidr, pod_cidrs):
+    """Plan minimum-hop Pod routes from a satellite-only link snapshot."""
+    subnets = validate_pod_cidrs(links, cluster_cidr=cluster_cidr, pod_cidrs=pod_cidrs)
 
     # Keep only reciprocal IPv4 links. The gateway is the peer end's IP.
     neighbors = {}
@@ -63,10 +77,11 @@ def plan_pod_routes(links, *, cluster_cidr, pod_cidrs):
             remote = links[peer][source]
             if local is not None and remote is not None and local.network == remote.network:
                 if local.ip != remote.ip:
-                    neighbors[source][peer] = str(remote.ip)
+                    neighbors[source][peer] = (peer, str(remote.ip))
 
     plan = {name: {} for name in links}
     for dst, subnet in subnets.items():
+        cidr = str(subnet)
         # Start at the destination. The edge back toward the BFS root is
         # each satellite's first hop, including for satellites without Pods.
         visited = {dst}
@@ -78,7 +93,7 @@ def plan_pod_routes(links, *, cluster_cidr, pod_cidrs):
                     continue
                 visited.add(source)
                 queue.append(source)
-                plan[source][str(subnet)] = (peer, neighbors[source][peer])
+                plan[source][cidr] = neighbors[source][peer]
     return plan
 
 
@@ -98,7 +113,7 @@ def configure_pod_routes(satellite, *, cluster_cidr, pod_cidr, routes):
         network = _pod_subnet(cidr)
         if (network == pool or not network.subnet_of(pool)
                 or (local is not None and network.overlaps(local))
-                or any(network.overlaps(existing) for existing in paths)):
+                or network in paths):
             raise ValueError("remote Pod subnets must be disjoint and inside the cluster CIDR")
         link = satellite.peer2link.get(peer)
         gateway = IPv4Address(gateway)
@@ -110,6 +125,7 @@ def configure_pod_routes(satellite, *, cluster_cidr, pod_cidr, routes):
                                                        link_network.broadcast_address):
             raise ValueError(f"invalid next hop on satellite link {peer!r}")
         paths[network] = ("via", str(gateway), "dev", peer)
+    _check_disjoint(paths)
 
     def ip(*args, input_text=None):
         return subprocess.run(

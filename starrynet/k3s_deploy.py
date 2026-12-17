@@ -34,6 +34,7 @@ def deploy_agents(starrynet, *, server, cluster_cidr, agents, workers, kubeconfi
 
     by_worker = {} # by_worker[worker_id]["SHxOxSx"]
     addresses = {}
+    used_ips = set()
     pod_cidrs = {}
     for name, config in agents.items():
         node = starrynet.nodes.get(name)
@@ -43,8 +44,9 @@ def deploy_agents(starrynet, *, server, cluster_cidr, agents, workers, kubeconfi
             raise ValueError(f"unknown Agent configuration for {name}")
         validate_runtime(config.get('snapshotter', 'native'), config.get('offline_images', {}))
         ip = str(IPv4Address(config['node_ip']))
-        if ip in addresses.values() or name.lower() in addresses:
+        if ip in used_ips or name.lower() in addresses:
             raise ValueError(f"duplicate Kubernetes node name or address: {name}")
+        used_ips.add(ip)
         for field in ('cpu_max', 'memory_max'):
             value = config.get(field)
             if value is not None and (type(value) is not int or value <= 0):
