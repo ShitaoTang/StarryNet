@@ -286,7 +286,9 @@ starrynet> path
 
 ## K3s Workers
 
-Each Worker runs one `sn-worker` daemon and can host many satellite Agents. For a temporary OrbitWeaver cluster, follow `deploy/starrynet/README.md` in the K3s `orbitweaver` branch. Its `up` command uses the IP addresses in `Machines` to prepare Workers, connect the management network and start K3s.
+Each Worker runs one `sn-worker` daemon and can host many satellite Agents. For a temporary OrbitWeaver cluster, follow `deploy/starrynet/README.md` in the K3s `orbitweaver` branch. Its `up` command uses the IP addresses in `Machines` to prepare Workers and start K3s. By default it connects Agents over a management bridge.
+
+Set `provision.ground_station` to `"GS0"` in that deployment to run the Server in the local station's network namespace. Use one antenna. StarryNet routes the Server and Agent addresses over the active ground link and reciprocal satellite links, replacing the routes on handover. Satellite Pod routes remain independent of ground contact.
 
 ### Manual setup
 

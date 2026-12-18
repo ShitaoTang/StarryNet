@@ -471,6 +471,8 @@ class OrchestraterDaemon:
             elif cmd_type == 'stop_k3s_agents':
                 self.k3s_agents.stop()
                 result = {}
+            elif cmd_type == 'ground_routes':
+                result = self._ground_routes(**params)
             elif cmd_type == 'update_pod_routes':
                 result = self._handle_pod_routes(params)
             elif cmd_type == 'nodes':
@@ -805,6 +807,14 @@ class OrchestraterDaemon:
             context.nodes, satellites, server=params['server'],
             assets_dir=params['assets_dir'], cgroup_parent=params['cgroup_parent'], manifest=manifest,
         )
+
+    def _ground_routes(self, station_ip, endpoints):
+        from .ground import configure_ground_routes
+
+        nodes = self._get_context().nodes
+        for name, entry in endpoints.items():
+            configure_ground_routes(nodes[name], **entry)
+        return list(endpoints)
 
     def _handle_pod_routes(self, params):
         from .pod_network import configure_pod_routes

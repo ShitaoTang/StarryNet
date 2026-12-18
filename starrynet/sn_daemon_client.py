@@ -261,6 +261,13 @@ class SSHDaemonClient:
         if response.get('status') != 'success':
             raise RuntimeError(f'Agent stop failed: {response.get("message")}')
 
+    def update_ground_routes(self, station_ip, endpoints):
+        result = self._send_command_via_ssh({
+            'c': 'ground_routes', 'p': dict(station_ip=station_ip, endpoints=endpoints)
+        }, timeout=max(self.timeout, NODE_BATCH_TIMEOUT))
+        if result.get('status') != 'success' or set(result['result']) != endpoints.keys():
+            raise RuntimeError(f"ground routes failed: {result.get('message', 'incomplete batch')}")
+
     def update_pod_routes(self, cluster_cidr, satellites):
         report = {'applied': [], 'errors': []}
         for command in _route_batches(cluster_cidr, satellites):

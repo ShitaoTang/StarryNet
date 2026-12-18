@@ -84,6 +84,7 @@ class StarryNet():
         self.random = random.Random(self.random_seed)
         self.network_history = []
         self.pod_route_history = []
+        self.ground = None
         self._pod_routing = None
         self._applied_pod_routes = None
         self._pod_plan_cache = (None, None)
@@ -391,6 +392,7 @@ class StarryNet():
 
     def create_nodes(self):
         self._active_topology_time = None
+        self.ground = None
         self._applied_pod_routes = None
         print('Initializing nodes ...')
         begin = time.time()
@@ -443,9 +445,21 @@ class StarryNet():
             self._applied_pod_routes = None
             raise RuntimeError(f'Network update failed at {t}s: {errors}')
         self._active_topology_time = t
+        if self.ground is not None:
+            self.ground.sync(self, changes)
         if self._pod_routing is not None:
             self.sync_pod_routes(changes=changes)
         return records
+
+    def enable_ground_routing(self, station, addresses):
+        from .ground import GroundNetwork
+
+        if self._active_topology_time is None or station not in self.nodes or self.nodes[station].node_type != NodeType.GS:
+            raise ValueError("create the station and links before enabling ground routing")
+        if addresses.keys() != set(self.total_sat_lst) | {station}:
+            raise ValueError("provide one control address per satellite and one for the station")
+        self.ground = GroundNetwork(station, addresses)
+        self.ground.sync(self)
 
     def deploy_k3s(self, **options):
         """Start satellite Agents on the Workers and wait for them to be Ready."""
@@ -791,6 +805,8 @@ class StarryNet():
                 worker.damage_nodes(lst)
         chosen_set = set(chosen)
         self.undamaged_lst = [sat for sat in self.undamaged_lst if sat not in chosen_set]
+        if chosen and self.ground is not None:
+            self.ground.sync(self)
         if chosen and self._pod_routing is not None:
             self.sync_pod_routes()
         machine_map = {}
@@ -814,6 +830,8 @@ class StarryNet():
         for worker in self.worker_lst:
             worker.recover_nodes()
         self.undamaged_lst = self.total_sat_lst.copy()
+        if self.ground is not None:
+            self.ground.sync(self)
         if self._pod_routing is not None:
             self.sync_pod_routes()
         self._set_event_result(event, result={'recovered': True})
@@ -1011,6 +1029,7 @@ class StarryNet():
         for worker in self.worker_lst:
             worker.clean()
         self._active_topology_time = None
+        self.ground = None
         self._applied_pod_routes = None
         self._pod_plan_cache = (None, None)
         print("All containers and links removed.")
