@@ -90,6 +90,7 @@ class OrchestraterDaemon:
                  port=DEFAULT_PORT, username='starrynet', password='123456'):
         self.workdir = workdir or os.path.curdir
         self.k3s_agents = SatelliteAgents(self.workdir)
+        self.control = None
         self.machine_id = machine_id
         self.port = port
         self.username = username
@@ -259,6 +260,7 @@ class OrchestraterDaemon:
 
         # Tear down containers/links so netns + vxlan (VNI) are actually freed.
         try:
+            self._close_control()
             self.k3s_agents.stop()
             context = getattr(self, 'orchestrator_context', None)
             if context is not None:
@@ -461,7 +463,7 @@ class OrchestraterDaemon:
             elif cmd_type == 'start_k3s_agents':
                 result = self._handle_start_k3s(params)
             elif cmd_type in ('agent_revision', 'agent_intent'):
-                if os.environ.get('STARRYNET_AGENT_WAKE') != '1':
+                if self.control or os.environ.get('STARRYNET_AGENT_WAKE') != '1':
                     raise RuntimeError('Agent lifecycle is not enabled on this Worker')
                 node = self._get_context().nodes[params['satellite']]
                 if cmd_type == 'agent_revision':
@@ -473,6 +475,8 @@ class OrchestraterDaemon:
                 result = {}
             elif cmd_type == 'ground_routes':
                 result = self._ground_routes(**params)
+            elif cmd_type == 'set_sensors':
+                result = self.control.set_sensors(**params)
             elif cmd_type == 'update_pod_routes':
                 result = self._handle_pod_routes(params)
             elif cmd_type == 'nodes':
@@ -562,6 +566,7 @@ class OrchestraterDaemon:
 
             self._update_rlimits(len(node_configs) * 4)
 
+            self._close_control()
             return context.init_nodes(self.workdir, node_configs)
         except Exception as e:
             raise Exception(f"Nodes initialization failed: {e}")
@@ -711,6 +716,7 @@ class OrchestraterDaemon:
 
     def _handle_clean(self, params):
         try:
+            self._close_control()
             self.k3s_agents.stop()
             context = self._get_context()
             context.clean()
@@ -808,12 +814,24 @@ class OrchestraterDaemon:
             assets_dir=params['assets_dir'], cgroup_parent=params['cgroup_parent'], manifest=manifest,
         )
 
+    def _close_control(self):
+        if self.control:
+            self.control.close()
+            self.control = None
+
     def _ground_routes(self, station_ip, endpoints):
         from .ground import configure_ground_routes
 
         nodes = self._get_context().nodes
         for name, entry in endpoints.items():
             configure_ground_routes(nodes[name], **entry)
+        if self.control is None and os.environ.get('STARRYNET_GROUND_CONTROL') == '1':
+            satellites = {n: node for n, node in nodes.items() if node.ground_ip != station_ip}
+            if satellites:
+                from .ground_control import SatelliteControl
+
+                intent = self.k3s_agents.intent if os.environ.get('STARRYNET_AGENT_WAKE') == '1' else None
+                self.control = SatelliteControl(satellites, station_ip, self.password, intent)
         return list(endpoints)
 
     def _handle_pod_routes(self, params):
