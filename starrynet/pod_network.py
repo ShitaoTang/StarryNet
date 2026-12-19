@@ -1,6 +1,5 @@
 """IPv4 Pod networking over explicitly selected StarryNet links."""
 
-from collections import deque
 from ipaddress import IPv4Address, IPv4Network
 import json
 import subprocess
@@ -64,14 +63,14 @@ def validate_pod_cidrs(satellites, *, cluster_cidr, pod_cidrs):
 
 
 def plan_pod_routes(links, *, cluster_cidr, pod_cidrs):
-    """Plan minimum-hop Pod routes from a satellite-only link snapshot."""
+    """Plan symmetric minimum-hop Pod routes over reciprocal satellite links."""
     subnets = validate_pod_cidrs(links, cluster_cidr=cluster_cidr, pod_cidrs=pod_cidrs)
 
     # Keep only reciprocal IPv4 links. The gateway is the peer end's IP.
     neighbors = {}
     for source, peers in links.items():
         neighbors[source] = {}
-        for peer, local in sorted(peers.items()):
+        for peer, local in peers.items():
             if peer == source or peer not in links or source not in links[peer]:
                 continue
             remote = links[peer][source]
@@ -79,21 +78,26 @@ def plan_pod_routes(links, *, cluster_cidr, pod_cidrs):
                 if local.ip != remote.ip:
                     neighbors[source][peer] = (peer, str(remote.ip))
 
+    # Transit conntrack needs both directions. Break shortest-path ties by the
+    # set of satellites in the path, which is identical in reverse order.
+    bit = {name: 1 << index for index, name in enumerate(sorted(links, reverse=True))}
     plan = {name: {} for name in links}
     for dst, subnet in subnets.items():
         cidr = str(subnet)
-        # Start at the destination. The edge back toward the BFS root is
-        # each satellite's first hop, including for satellites without Pods.
         visited = {dst}
-        queue = deque([dst])
-        while queue:
-            peer = queue.popleft()
-            for source in neighbors[peer]:
-                if source in visited:
-                    continue
-                visited.add(source)
-                queue.append(source)
+        frontier = {dst: 0}
+        while frontier:
+            parents = {}
+            for peer, mask in frontier.items():
+                for source in neighbors[peer]:
+                    if source in visited:
+                        continue
+                    if source not in parents or mask > frontier[parents[source]]:
+                        parents[source] = peer
+            for source, peer in parents.items():
                 plan[source][cidr] = neighbors[source][peer]
+            visited.update(parents)
+            frontier = {source: frontier[peer] | bit[source] for source, peer in parents.items()}
     return plan
 
 
