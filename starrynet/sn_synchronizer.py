@@ -451,7 +451,7 @@ class StarryNet():
             self.sync_pod_routes(changes=changes)
         return records
 
-    def enable_ground_routing(self, station, addresses):
+    def enable_ground_routing(self, station, addresses, *, management=None):
         from .ground import GroundNetwork
 
         if self._active_topology_time is None or station not in self.nodes or self.nodes[station].node_type != NodeType.GS:
@@ -459,7 +459,10 @@ class StarryNet():
         if addresses.keys() != set(self.total_sat_lst) | {station}:
             raise ValueError("provide one control address per satellite and one for the station")
         self.ground = GroundNetwork(station, addresses)
-        self.ground.sync(self)
+        if management is None:
+            self.ground.sync(self)
+        else:
+            self.ground.bootstrap(self, management)
 
     def deploy_k3s(self, **options):
         """Start satellite Agents on the Workers and wait for them to be Ready."""

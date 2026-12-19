@@ -104,7 +104,7 @@ def prepare_images(node, group, process, data_dir, snapshotter, images, director
                     continue
                 if Path(f'/proc/{pid}/root{socket}').is_socket():
                     break
-            except (FileNotFoundError, PermissionError):
+            except (FileNotFoundError, PermissionError, ProcessLookupError):
                 continue
         else:
             time.sleep(0.5)

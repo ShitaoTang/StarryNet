@@ -1,5 +1,6 @@
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from ipaddress import IPv4Address
 import re
 import subprocess
@@ -38,6 +39,24 @@ class GroundNetwork:
             raise ValueError("provide distinct station and satellite addresses")
         self.applied = None
 
+    def bootstrap(self, sn, management):
+        """Use a temporary bridge until the first ground route sync."""
+        if self.applied is not None:
+            raise ValueError("cannot bootstrap an active ground network")
+        batches = {}
+        for name, ip in self.addresses.items():
+            worker = sn.nodes[name].worker
+            batches.setdefault(worker, {})[name] = dict(ip=ip, routes={}, management=management)
+        self._apply(batches)
+
+    def _apply(self, batches):
+        if batches:
+            with ThreadPoolExecutor(max_workers=len(batches)) as pool:
+                jobs = [pool.submit(w.update_ground_routes, self.addresses[self.station], batch)
+                        for w, batch in batches.items()]
+                for job in jobs:
+                    job.result()
+
     def sync(self, sn, changes=None):
         previous, station = self.applied, self.station
         touched = {n for op in ('add', 'del') for a, b, *_ in (changes or {}).get(op, ()) for n in (a, b)}
@@ -58,25 +77,32 @@ class GroundNetwork:
                 continue
             worker = sn.nodes[name].worker
             batches.setdefault(worker, {})[name] = dict(ip=self.addresses[name], routes=routes)
-        if batches:
-            with ThreadPoolExecutor(max_workers=len(batches)) as pool:
-                jobs = [pool.submit(w.update_ground_routes, self.addresses[station], batch)
-                        for w, batch in batches.items()]
-                for job in jobs:
-                    job.result()
+        self._apply(batches)
         self.applied = plan
         print(f"Ground link t={sn._active_topology_time}s: {station} -> "
               f"{next(iter(links[station]), 'offline')}, reachable={len(plan[station])}", flush=True)
 
 
-def configure_ground_routes(node, ip, routes):
+def configure_ground_routes(node, ip, routes, management=None):
     source = str(IPv4Address(ip))
+    if management is not None:
+        from .k3s_worker import attach_management
+
+        if routes or hasattr(node, 'ground_ip'):
+            raise ValueError('management is only available during ground bootstrap')
+        with ExitStack() as cleanup:
+            attach_management(node, source, management['server'], management, cleanup)
+            node.ground_management = cleanup.pop_all()
+        node.ground_ip = source
+        return
+
+    temporary = getattr(node, 'ground_management', None)
+    if getattr(node, 'ground_ip', source) != source:
+        raise ValueError('ground endpoint address changed')
     commands = []
-    if not hasattr(node, 'ground_ip'):
+    if temporary or not hasattr(node, 'ground_ip'):
         commands.extend(['link add sn-node type dummy', 'link set sn-node up',
                          f'address add {source}/32 dev sn-node'])
-    elif node.ground_ip != source:
-        raise ValueError('ground endpoint address changed')
     commands.append('route flush proto 243')
     for dst, (peer, via) in routes.items():
         link = node.peer2link.get(peer)
@@ -91,3 +117,6 @@ def configure_ground_routes(node, ip, routes):
     if result.returncode:
         raise RuntimeError(f'{node.name} ground routes: {result.stderr[:500]}')
     node.ground_ip = source
+    if temporary:
+        temporary.close()
+        del node.ground_management

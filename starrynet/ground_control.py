@@ -12,7 +12,7 @@ import time
 
 
 PORT = 18773
-TRANSIENT = {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENOBUFS, errno.ENETDOWN}
+TRANSIENT = {errno.EAGAIN, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENOBUFS, errno.ENETDOWN}
 
 
 def control_key(password):
@@ -171,6 +171,9 @@ class GroundControl:
         results = {}
         deadline = time.monotonic() + timeout
         while pending and time.monotonic() < deadline:
+            # Never inherit the last receive timeout. A full send queue leaves
+            # the request pending for the next round under the same deadline.
+            sock.setblocking(False)
             for num, (addr, data) in enumerate(pending.values(), 1):
                 send(sock, data, (addr, PORT))
                 # Pace polls to avoid overflowing the ground link queue.
