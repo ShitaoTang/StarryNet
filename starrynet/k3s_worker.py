@@ -62,6 +62,7 @@ class Agent:
     epoch: str = field(default_factory=lambda: uuid4().hex)
     serial: int = 0
     sleeping: bool = False
+    registration_restarts: int = 0
 
     def status(self, outcome):
         running = self.process is not None and self.process.poll() is None
@@ -85,6 +86,15 @@ class Agent:
         for directory in sorted(children, key=lambda path: len(path.parts), reverse=True):
             directory.rmdir()
         self.process = None
+
+    def restart_registration(self):
+        if (self.sleeping or self.process is None or self.process.poll() is None
+                or self.serial != self.registration_restarts or self.registration_restarts >= 2):
+            raise RuntimeError(f'{self.node.name}: cannot restart this Agent during registration')
+        self.sleep()
+        self.start_runtime()
+        self.registration_restarts += 1
+        self.serial += 1
 
     def sleep(self):
         # Also check locally: a Pod could have appeared since the inventory check.
@@ -119,6 +129,11 @@ class SatelliteAgents:
                 return agent.status('current')
             if epoch != agent.epoch or type(serial) is not int or serial != agent.serial:
                 return agent.status('stale')
+            if operation == 'restart_registration':
+                if self.prepared is None or (hasattr(node, 'ground_ip') and not hasattr(node, 'ground_management')):
+                    raise RuntimeError('not in staged bootstrap')
+                agent.restart_registration()
+                return agent.status('applied')
             if operation not in ('stop', 'reserve'):
                 raise ValueError("unknown Agent operation")
             if not agent.sleeping and not agent.status('current')['agent_running']:
@@ -302,8 +317,14 @@ class SatelliteAgents:
             snapshotter=snapshotter,
         )
         agent.start_runtime()
-        if offline_images:
-            prepare_images(node, group, agent.process, DATA_DIR, snapshotter, offline_images, assets / 'offline')
+        while offline_images:
+            try:
+                prepare_images(node, group, agent.process, DATA_DIR, snapshotter, offline_images, assets / 'offline')
+                break
+            except (RuntimeError, subprocess.SubprocessError, OSError):
+                if self.prepared is None or agent.process.poll() is None or agent.registration_restarts >= 2:
+                    raise
+                agent.restart_registration()
         return str(log)
 
     def stop(self):

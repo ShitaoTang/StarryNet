@@ -13,7 +13,7 @@ from .sn_synchronizer import NodeType
 
 def deploy_agents(starrynet, *, server, cluster_cidr, agents, workers, kubeconfig,
                   kubectl=("kubectl",), ready_timeout=180, api_server=None,
-                  register_first=(), on_registered=None, batch_size=4):
+                  register_first=(), on_registered=None, batch_size=4, on_pending=None):
     """Wait for each registration wave before handing its Ready UIDs to the caller.
 
     The caller can stop early Agents between waves. Only the remaining Agents
@@ -74,7 +74,7 @@ def deploy_agents(starrynet, *, server, cluster_cidr, agents, workers, kubeconfi
     logs = {}
     registered = {}
 
-    def launch(batch):
+    def launch(batch, active=()):
         errors = []
         with ThreadPoolExecutor(max_workers=len(batch)) as pool:
             jobs = {}
@@ -96,23 +96,32 @@ def deploy_agents(starrynet, *, server, cluster_cidr, agents, workers, kubeconfi
         if errors:
             raise RuntimeError(f"Agent startup failed: {errors}\nStarted Agent logs: {logs}")
         expected = {n.lower() for group in batch.values() for n in group}
-        ready = _wait_ready(read_nodes, addresses, expected, registered, ready_timeout)
+        expected.update(active)
+        ready = _wait_ready(read_nodes, addresses, expected, registered, ready_timeout, on_pending)
         registered.update(ready)
         return ready
 
-    pending = {i: [n for n in group if n in early] for i, group in by_worker.items()}
-    for offset in range(0, max(map(len, pending.values())), batch_size):
-        batch = {i: {n: by_worker[i][n] for n in names[offset:offset + batch_size]}
-                 for i, names in pending.items() if offset < len(names)}
-        on_registered(launch(batch))
-    remaining = {i: {n: config for n, config in group.items() if n not in early}
-                 for i, group in by_worker.items() if group.keys() - early}
-    if remaining:
-        launch(remaining)
+    def waves(names):
+        pending = {i: [n for n in group if n in names] for i, group in by_worker.items()}
+        for offset in range(0, max(map(len, pending.values())), batch_size):
+            yield {i: {n: by_worker[i][n] for n in group[offset:offset + batch_size]}
+                   for i, group in pending.items() if offset < len(group)}
+
+    if early:
+        for batch in waves(early):
+            on_registered(launch(batch))
+        # Initial placement needs every remaining Agent Ready at the same time.
+        active = {}
+        for batch in waves(agents.keys() - early):
+            active = launch(batch, active)
+    else:
+        launch(by_worker)
     return {'ready': registered, 'logs': logs}
 
 
-def _wait_ready(read_nodes, addresses, expected, registered, ready_timeout):
+def _wait_ready(read_nodes, addresses, expected, registered, ready_timeout, on_pending=None):
+    next_check = time.monotonic() + 10
+    identities = dict(registered)
     deadline = time.monotonic() + ready_timeout
     ready = {}
     while (remaining := deadline - time.monotonic()) > 0:
@@ -131,7 +140,7 @@ def _wait_ready(read_nodes, addresses, expected, registered, ready_timeout):
                 if name in seen or not meta.get('uid') or meta.get('deletionTimestamp'):
                     raise RuntimeError(f"Invalid Agent identity: {name}")
                 seen.add(name)
-                if name in registered and registered[name] != meta['uid']:
+                if identities.setdefault(name, meta['uid']) != meta['uid']:
                     raise RuntimeError(f"Agent replaced between batches: {name}")
                 if name not in expected:
                     continue
@@ -148,5 +157,8 @@ def _wait_ready(read_nodes, addresses, expected, registered, ready_timeout):
                 raise RuntimeError("previously registered Agent disappeared")
             if ready.keys() == expected:
                 return ready
+            if on_pending and time.monotonic() >= next_check:
+                on_pending(expected - ready.keys())
+                next_check = time.monotonic() + 10
         time.sleep(min(1, max(0, deadline - time.monotonic())))
     raise TimeoutError(f"Nodes not Ready: {sorted(expected - ready.keys())}")
