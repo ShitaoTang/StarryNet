@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 import os
+import errno
 import subprocess
 import ctypes
 import ipaddress
@@ -35,6 +36,16 @@ def _switch_netns(node_pid: int):
             raise OSError(error, os.strerror(error))
     finally:
         os.close(pid_fd)
+
+def _interface_bytes(lines):
+    counters = {}
+    for line in lines:
+        name, sep, fields = line.rpartition(':')
+        if sep:
+            fields = fields.split()
+            counters[name.strip()] = {'rx_bytes': int(fields[0]), 'tx_bytes': int(fields[8])}
+    return counters
+
 
 def _sysctl(param: str, value: str, check: bool = True, *, restore=None):
     path = Path('/proc/sys') / param.replace('.', '/')
@@ -336,11 +347,18 @@ class OrchestratorContext:
             for name, node in self.nodes.items():
                 _switch_netns(node.pid)
                 interfaces = {}
+                counters = _interface_bytes(Path(f'/proc/{node.pid}/net/dev').read_text().splitlines())
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                     for idx, ifname in socket.if_nameindex():
                         request = struct.pack('256s', ifname.encode())
-                        flags = struct.unpack_from('H', fcntl.ioctl(sock, 0x8913, request), 16)[0]
-                        interfaces[ifname] = {'index': idx, 'up': bool(flags & 1)}
+                        try:
+                            flags = struct.unpack_from('H', fcntl.ioctl(sock, 0x8913, request), 16)[0]
+                        except OSError as exc:
+                            # A transient Pod interface can disappear between the two snapshots.
+                            if exc.errno == errno.ENODEV and ifname not in node.peer2link:
+                                continue
+                            raise
+                        interfaces[ifname] = {'index': idx, 'up': bool(flags & 1), **counters.get(ifname, {})}
                 result[name] = {'state': node.status.name, 'interfaces': interfaces,
                                 'registered_peers': list(node.peer2link)}
         finally:
