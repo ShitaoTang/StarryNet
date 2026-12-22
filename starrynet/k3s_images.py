@@ -137,8 +137,12 @@ def _import_images(ctr, snapshotter, images, directory):
                 subprocess.run((*ctr, 'images', 'import', '--local', '--snapshotter', snapshotter,
                                 '--base-name', tag.rsplit(':', 1)[0], '-'),
                                stdin=source, check=True, timeout=300)
-        if not unpacked():
-            raise RuntimeError(f'{image} is not fully unpacked in {snapshotter}')
+            if not unpacked():
+                raise RuntimeError(f'{image} is not fully unpacked in {snapshotter}')
+
+        # Offline Pods use Never. Keep the image available on idle migration targets.
+        subprocess.run((*ctr, 'images', 'label', tag, 'io.cri-containerd.pinned=pinned'),
+                       check=True, stdout=subprocess.DEVNULL, timeout=30)
 
 
 def common_images(manifests):
